@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"time"
 
 	"github.com/nadoo/conflag"
@@ -152,12 +153,33 @@ check=disable: disable health check`)
 	return conf
 }
 
+// isAbsPath reports whether p is absolute in either the native (OS-specific)
+// sense or the POSIX sense.
+//
+// glider configs are written on many platforms and are often copied between
+// them, so both spellings have to be honoured. path.IsAbs alone does not
+// recognise a Windows path at all: "D:\rules" and "\\server\share\rules" are
+// not absolute to it, so such a value used to be joined onto the config
+// directory ("D:\conf\D:\rules") and silently resolved to nothing. Conversely
+// filepath.IsAbs alone does not recognise a POSIX-looking "/etc/glider/rules"
+// on Windows, which would break configs written for a unix deployment.
+func isAbsPath(p string) bool {
+	return filepath.IsAbs(p) || path.IsAbs(p)
+}
+
+// resolveConfPath returns p unchanged when it is absolute, otherwise p resolved
+// against the directory of the config file.
+func resolveConfPath(p string) string {
+	if isAbsPath(p) {
+		return p
+	}
+	return filepath.Join(flag.ConfDir(), p)
+}
+
 func loadRules(conf *Config) {
 	// rulefiles
 	for _, ruleFile := range conf.RuleFiles {
-		if !path.IsAbs(ruleFile) {
-			ruleFile = path.Join(flag.ConfDir(), ruleFile)
-		}
+		ruleFile = resolveConfPath(ruleFile)
 
 		rule, err := rule.NewConfFromFile(ruleFile)
 		if err != nil {
@@ -168,11 +190,20 @@ func loadRules(conf *Config) {
 	}
 
 	if conf.RulesDir != "" {
-		if !path.IsAbs(conf.RulesDir) {
-			conf.RulesDir = path.Join(flag.ConfDir(), conf.RulesDir)
+		conf.RulesDir = resolveConfPath(conf.RulesDir)
+
+		// The error must never be dropped: a mistyped or Windows-absolute
+		// rules-dir used to resolve to a nonexistent folder, load zero rules and
+		// leave every request on the default forwarder with no hint why.
+		ruleFolderFiles, err := rule.ListDir(conf.RulesDir, ".rule")
+		if err != nil {
+			log.Printf("[rule] ERROR: can not read rules-dir %q: %v", conf.RulesDir, err)
+			return
+		}
+		if len(ruleFolderFiles) == 0 {
+			log.Printf("[rule] WARNING: rules-dir %q contains no *.rule file, no rule is loaded", conf.RulesDir)
 		}
 
-		ruleFolderFiles, _ := rule.ListDir(conf.RulesDir, ".rule")
 		for _, ruleFile := range ruleFolderFiles {
 			rule, err := rule.NewConfFromFile(ruleFile)
 			if err != nil {
