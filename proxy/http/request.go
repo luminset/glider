@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
-	"net"
 	"net/netip"
 	"net/textproto"
 	"net/url"
@@ -12,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/nadoo/glider/pkg/log"
+	"github.com/nadoo/glider/proxy"
 )
 
 // Methods are http methods from rfc.
@@ -93,7 +93,18 @@ func parseRequest(r *bufio.Reader) (*request, error) {
 	}
 
 	if err != nil {
-		log.F("[http] parse request url error: %s, uri: %s", err, uri)
+		if readings := bareIPv6Readings(uri); len(readings) > 1 {
+			// Naming the case and listing both readings makes the rejection
+			// self-explanatory wherever this error surfaces: in the log, and on
+			// the 400 error page the client itself sees.
+			err = fmt.Errorf("request URI %q uses an IPv6 literal without brackets, "+
+				"which has %d legal readings (%s), so the address/port split would be a guess; "+
+				"RFC 3986 requires http://[addr]:port/", uri, len(readings), strings.Join(readings, ", "))
+			log.F("[http] %s, ua: %q", err, header.Get("User-Agent"))
+			return nil, err
+		}
+
+		log.F("[http] parse request url error: %s, uri: %s, ua: %q", err, uri, header.Get("User-Agent"))
 		return nil, err
 	}
 
@@ -106,9 +117,20 @@ func parseRequest(r *bufio.Reader) (*request, error) {
 	// a bracketed IPv6 literal already contains ':' without carrying a port, so
 	// the port must be taken from the parsed URL instead of looking for ':'.
 	tgt := u.Host
-	if u.Port() == "" {
-		tgt = net.JoinHostPort(u.Hostname(), "80")
+	if tgt == "" {
+		// origin-form request ("GET /path HTTP/1.1"): the authority is not in the
+		// request URI at all, it is in the Host header. Without this fallback the
+		// target became ":80" and every such request failed with 502.
+		tgt = header.Get("Host")
+		if tgt == "" {
+			return nil, fmt.Errorf("origin-form request %q carries no Host header, "+
+				"so the target host is unknown", uri)
+		}
 	}
+	// SetDefaultPort appends the default port only when it is missing and keeps
+	// an IPv6 literal bracketed exactly once, so "example.com", "example.com:8080",
+	// "[::1]" and "[::1]:8080" all come out usable.
+	tgt = proxy.SetDefaultPort(tgt, "80")
 
 	req := &request{
 		method:    method,
@@ -143,21 +165,8 @@ func parseRequest(r *bufio.Reader) (*request, error) {
 // address and port is never a guess; anything else is returned unchanged and
 // keeps failing the caller's url.ParseRequestURI.
 func bracketBareIPv6URI(uri string) (string, bool) {
-	i := strings.Index(uri, "://")
-	if i < 0 {
-		return uri, false
-	}
-	scheme, rest := uri[:i+3], uri[i+3:]
-
-	authority, tail := rest, ""
-	if j := strings.IndexAny(rest, "/?#"); j >= 0 {
-		authority, tail = rest[:j], rest[j:]
-	}
-
-	// Already bracketed, or not a bare IPv6 literal: a host carrying a port has
-	// at most one colon, and a userinfo form ("user:pass@host") is left alone so
-	// that only a plain authority is ever rewritten.
-	if strings.ContainsAny(authority, "[]") || strings.Count(authority, ":") < 2 {
+	scheme, authority, tail, ok := splitBareIPv6URI(uri)
+	if !ok {
 		return uri, false
 	}
 
@@ -172,9 +181,57 @@ func bracketBareIPv6URI(uri string) (string, bool) {
 	return scheme + "[" + addr + "]:" + port + tail, true
 }
 
-// onlyIPv6Reading returns the single legal reading of a bare
-// "IPv6-literal[:port]" string as an address and an optional port. It reports
-// ok == false when the string has no reading at all, or more than one.
+// splitBareIPv6URI cuts uri at its authority and reports whether that authority
+// is a plain, unbracketed literal worth testing for an IPv6 reading at all. A
+// host carrying a port has at most one colon, and a userinfo form
+// ("user:pass@host") is left alone so that only a plain authority is rewritten.
+func splitBareIPv6URI(uri string) (scheme, authority, tail string, ok bool) {
+	i := strings.Index(uri, "://")
+	if i < 0 {
+		return "", "", "", false
+	}
+
+	scheme, rest := uri[:i+3], uri[i+3:]
+	authority, tail = rest, ""
+	if j := strings.IndexAny(rest, "/?#"); j >= 0 {
+		authority, tail = rest[:j], rest[j:]
+	}
+
+	if strings.ContainsAny(authority, "[]") || strings.Count(authority, ":") < 2 {
+		return "", "", "", false
+	}
+	return scheme, authority, tail, true
+}
+
+// bareIPv6Readings lists every legal way to read the unbracketed IPv6 literal in
+// uri, formatted as "[addr]:port". More than one entry means the literal is
+// ambiguous, so there is nothing to repair and the request has to be refused.
+func bareIPv6Readings(uri string) []string {
+	_, authority, _, ok := splitBareIPv6URI(uri)
+	if !ok {
+		return nil
+	}
+
+	readings := ipv6Readings(authority)
+	out := make([]string, 0, len(readings))
+	for _, rd := range readings {
+		if rd.port == "" {
+			out = append(out, "["+rd.addr+"] (no port)")
+			continue
+		}
+		out = append(out, "["+rd.addr+"]:"+rd.port)
+	}
+	return out
+}
+
+// ipv6Reading is one legal way to read a bare "IPv6-literal[:port]" string.
+type ipv6Reading struct {
+	addr string
+	port string // empty when the whole string is the address and carries no port
+}
+
+// ipv6Readings returns every legal reading of s, an unbracketed
+// "IPv6-literal[:port]" authority.
 //
 // Two readings are common because "::" may stand for one or more groups of
 // zeros: "2001:db8::5e:443" reads both as the address "2001:db8::5e" with port
@@ -182,11 +239,11 @@ func bracketBareIPv6URI(uri string) (string, bool) {
 // second reading exists only when the trailing group is a valid IPv6 group,
 // which holds four hex digits at most: a five-digit tail such as "14000"
 // cannot be a group, so the port reading is the only one left.
-func onlyIPv6Reading(s string) (addr, port string, ok bool) {
-	readings := 0
+func ipv6Readings(s string) []ipv6Reading {
+	var out []ipv6Reading
 
 	if isIPv6Literal(s) {
-		addr, port, readings = s, "", 1
+		out = append(out, ipv6Reading{addr: s})
 	}
 
 	for i := len(s) - 1; i > 0; i-- {
@@ -194,16 +251,23 @@ func onlyIPv6Reading(s string) (addr, port string, ok bool) {
 			continue
 		}
 		head, p := s[:i], s[i+1:]
-		if !isPortNumber(p) || !isIPv6Literal(head) {
-			continue
+		if isPortNumber(p) && isIPv6Literal(head) {
+			out = append(out, ipv6Reading{addr: head, port: p})
 		}
-		addr, port, readings = head, p, readings+1
 	}
 
-	if readings != 1 {
+	return out
+}
+
+// onlyIPv6Reading returns the single legal reading of a bare
+// "IPv6-literal[:port]" string as an address and an optional port. It reports
+// ok == false when the string has no reading at all, or more than one.
+func onlyIPv6Reading(s string) (addr, port string, ok bool) {
+	readings := ipv6Readings(s)
+	if len(readings) != 1 {
 		return "", "", false
 	}
-	return addr, port, true
+	return readings[0].addr, readings[0].port, true
 }
 
 // isIPv6Literal reports whether s is an unbracketed IPv6 address.

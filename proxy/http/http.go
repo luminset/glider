@@ -79,8 +79,26 @@ func cleanHeaders(header textproto.MIMEHeader) {
 	header.Del("Proxy-Authorization")
 	header.Del("TE")
 	header.Del("Trailers")
-	header.Del("Transfer-Encoding")
 	header.Del("Upgrade")
+
+	// Transfer-Encoding must be preserved. glider relays the request body bytes
+	// verbatim -- server.go copies the client stream straight to the upstream
+	// without decoding it -- so the chunked framing on the wire only means
+	// anything to the upstream if the header that announces it arrives too.
+	// Deleting it made the upstream see a body-less request (cl=0, te=-) while
+	// the client still got a 200, so every chunked upload was silently dropped.
+	//
+	// Content-Length is removed whenever a transfer coding is present: RFC 7230
+	// 3.3.3 gives Transfer-Encoding precedence, and forwarding both leaves the
+	// two framings free to disagree, which is the classic request smuggling setup.
+	if te := header.Get("Transfer-Encoding"); te != "" {
+		if !strings.EqualFold(strings.TrimSpace(te), "chunked") {
+			// glider can neither decode nor re-encode a transfer coding, so the
+			// value is passed through untouched and the upstream decides.
+			log.F("[http] relaying non-chunked Transfer-Encoding %q as-is", te)
+		}
+		header.Del("Content-Length")
+	}
 }
 
 func writeStartLine(w io.Writer, s1, s2, s3 string) {
