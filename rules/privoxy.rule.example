@@ -3,11 +3,17 @@
 # 用法：把本文件复制为 privoxy.rule（与其它 *.rule 同目录，被 -rules-dir 自动加载），
 #       并把 <PRIVOXY_ADDR> 换成你的 privoxy 地址（例如 127.0.0.1:8118）。
 #
-# 总开关（glider.conf 或命令行，二选一）：
+# 总开关（glider.conf 或命令行，二选一；这是主配置选项，不要写进规则文件）：
 #   privoxycompat=on
 #   # 或：glider.exe -privoxycompat=on ...
 #   开关关闭时，下面的 privoxy:// 通路会明确报错（不会静默走别的通路），
 #   其它规则与流量完全不受影响。
+#
+# 规则文件里只能用 forward=privoxy://... 和 domain=...。
+# privoxyaddr / privoxydomain / privoxytimeout 是主配置全局选项（模式 B），
+# 写进规则文件会报 "flag provided but not defined" 并退出。
+# config.privoxy.org 是 privoxy 自身的特殊关联地址，必须由 privoxy 回显，
+# 和自定义后缀一样需要显式转接，不能用普通 DNS 解析结果判断。
 #
 # 为什么必须用 privoxy:// 而不是 http:// ：
 #   privoxy 只对它自己代理的「明文 HTTP 请求（绝对 URI）」应用 +redirect / +block 动作；
@@ -19,8 +25,10 @@
 
 forward=privoxy://<PRIVOXY_ADDR>
 
-# 命中 .da 后缀（最长后缀匹配，自动覆盖 *.da；可再列其它后缀，每行一个 domain=）
+# 命中 .da 后缀与 privoxy 自身的 config.privoxy.org
+# （最长后缀匹配；可再列其它后缀，每行一个 domain=）
 domain=da
+domain=config.privoxy.org
 
 # 本规则只有 1 个 forwarder，glider 会自动关闭健康检查；此处显式声明以免误改
 check=disable
