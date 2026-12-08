@@ -18,6 +18,13 @@ import (
 // AnswerHandler function handles the dns TypeA or TypeAAAA answer.
 type AnswerHandler func(domain string, ip netip.Addr) error
 
+// ipv6Supporter is implemented by proxies that can tell whether a destination
+// still has a usable IPv6 forwarder. It is optional so that the dns package
+// does not depend on the rule implementation.
+type ipv6Supporter interface {
+	SupportsIPv6For(dst string) bool
+}
+
 // Config for dns.
 type Config struct {
 	Servers   []string
@@ -69,29 +76,55 @@ func (c *Client) Exchange(reqBytes []byte, clientAddr string, preferTCP bool) ([
 		return nil, err
 	}
 
-	if c.config.NoAAAA && req.Question.QTYPE == QTypeAAAA {
-		respBytes := valCopy(reqBytes)
-		respBytes[2] |= uint8(ResponseMsg) << 7
-		return respBytes, nil
+	if req.Question.QTYPE == QTypeAAAA {
+		reason := ""
+		if c.config.NoAAAA {
+			reason = "dnsnoaaaa"
+		} else if supporter, ok := c.proxy.(ipv6Supporter); ok &&
+			!supporter.SupportsIPv6For(req.Question.QNAME+":0") {
+			reason = "no IPv6-capable forwarder"
+		}
+
+		if reason != "" {
+			// Say so: without this line a filtered AAAA query is indistinguishable
+			// from one the client never sent, which is exactly the question "why is
+			// there no IPv6 route/answer" comes down to.
+			log.F("[dns] %s <-> dropped AAAA query for %s (%s)",
+				clientAddr, req.Question.QNAME, reason)
+
+			respBytes := valCopy(reqBytes)
+			respBytes[2] |= uint8(ResponseMsg) << 7
+			return respBytes, nil
+		}
 	}
 
 	if req.Question.QTYPE == QTypeA || req.Question.QTYPE == QTypeAAAA {
-		if v, expired := c.cache.Get(qKey(req.Question)); len(v) > 2 {
+		v, note, expired := c.cache.Get(qKey(req.Question))
+		if len(v) > 2 {
 			v = valCopy(v)
 			binary.BigEndian.PutUint16(v[:2], req.ID)
 
 			if c.config.CacheLog {
-				log.F("[dns] %s <-> cache, type: %d, %s",
-					clientAddr, req.Question.QTYPE, req.Question.QNAME)
+				// name the origin of the cached answer, otherwise "cache" tells
+				// you nothing about whether the lookup ever went through a proxy
+				src := note
+				if src == "" {
+					src = "unknown source"
+				}
+				log.F("[dns] %s <-> cache from %s, type: %d, %s",
+					clientAddr, src, req.Question.QTYPE, req.Question.QNAME)
 			}
 
 			if expired { // update cache
-				go func(qname string, reqBytes []byte, preferTCP bool) {
-					defer pool.PutBuffer(reqBytes)
-					if dnsServer, network, dialerAddr, respBytes, err := c.exchange(qname, reqBytes, preferTCP); err == nil {
+				// Copy the inputs before handing them to the goroutine: the caller
+				// owns reqBytes and will return it to the pool on this return.
+				qname, refreshReq, refreshTCP := req.Question.QNAME, valCopy(reqBytes), preferTCP
+				go proxy.Guard("dns-cache-refresh", func() {
+					defer pool.PutBuffer(refreshReq)
+					if dnsServer, network, dialerAddr, respBytes, err := c.exchange(qname, refreshReq, refreshTCP); err == nil {
 						c.handleAnswer(respBytes, "cache", dnsServer, network, dialerAddr)
 					}
-				}(req.Question.QNAME, valCopy(reqBytes), preferTCP)
+				})
 			}
 			return v, nil
 		}
@@ -129,7 +162,7 @@ func (c *Client) handleAnswer(respBytes []byte, clientAddr, dnsServer, network, 
 		ttl = 1800
 	}
 
-	c.cache.Set(qKey(resp.Question), valCopy(respBytes), ttl)
+	c.cache.Set(qKey(resp.Question), valCopy(respBytes), ttl, dnsServer+"("+network+") via "+dialerAddr)
 	log.F("[dns] %s <-> %s(%s) via %s, %s/%d: %s, ttl: %ds",
 		clientAddr, dnsServer, network, dialerAddr, resp.Question.QNAME, resp.Question.QTYPE, strings.Join(ips, ","), ttl)
 
@@ -179,6 +212,11 @@ func (c *Client) exchange(qname string, reqBytes []byte, preferTCP bool) (
 		network = "udp"
 	}
 
+	// Describe, not Addr: the group suffix is what tells you which rule sent
+	// this lookup through a proxy. The comparisons above deliberately stay on
+	// Addr(), they must not see the suffix.
+	via := proxy.Describe(dialer)
+
 	ups := c.UpStream(qname)
 	server = ups.Server()
 	for range ups.Len() {
@@ -187,7 +225,7 @@ func (c *Client) exchange(qname string, reqBytes []byte, preferTCP bool) (
 		if err != nil {
 			newServer := ups.SwitchIf(server)
 			log.F("[dns] error in resolving %s, failed to connect to server %v via %s: %v, next server: %s",
-				qname, server, dialer.Addr(), err, newServer)
+				qname, server, via, err, newServer)
 			server = newServer
 			continue
 		}
@@ -211,7 +249,7 @@ func (c *Client) exchange(qname string, reqBytes []byte, preferTCP bool) (
 
 		newServer := ups.SwitchIf(server)
 		log.F("[dns] error in resolving %s, failed to exchange with server %v via %s: %v, next server: %s",
-			qname, server, dialer.Addr(), err, newServer)
+			qname, server, via, err, newServer)
 
 		server = newServer
 	}
@@ -221,7 +259,7 @@ func (c *Client) exchange(qname string, reqBytes []byte, preferTCP bool) (
 		c.proxy.Record(dialer, false)
 	}
 
-	return server, network, dialer.Addr(), respBytes, err
+	return server, network, via, respBytes, err
 }
 
 // exchangeTCP exchange with server over tcp.
@@ -307,7 +345,7 @@ func (c *Client) AddRecord(record string) error {
 		return err
 	}
 
-	c.cache.Set(qKey(m.Question), valCopy(wb.Bytes()), 0)
+	c.cache.Set(qKey(m.Question), valCopy(wb.Bytes()), 0, "record")
 
 	return nil
 }

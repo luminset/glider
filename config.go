@@ -80,6 +80,16 @@ check=http://HOST[:PORT][/URI][#expect=REGEX_MATCH_IN_RESP_LINE]
 check=https://HOST[:PORT][/URI][#expect=REGEX_MATCH_IN_RESP_LINE]
 check=file://SCRIPT_PATH: run a check script, healthy when exitcode=0, env vars: FORWARDER_ADDR,FORWARDER_URL
 check=disable: disable health check`)
+	flag.StringVar(&conf.Strategy.FamilyRoute, "familyroute", "off",
+		"EXPERIMENTAL: family-aware routing and per-family probing, off|on (default off). check4/check6/check4udp/check6udp are ignored until this is explicitly on")
+	flag.StringVar(&conf.Strategy.Check4, "check4", "",
+		"EXPERIMENTAL (requires familyroute=on): IPv4 TCP capability check, e.g. tcp://1.1.1.1:443. Empty falls back to -check")
+	flag.StringVar(&conf.Strategy.Check6, "check6", "",
+		"EXPERIMENTAL (requires familyroute=on): IPv6 TCP capability check, e.g. tcp://[2606:4700:4700::1111]:443. Empty means IPv6 is never probed")
+	flag.StringVar(&conf.Strategy.Check4UDP, "check4udp", "",
+		"EXPERIMENTAL (requires familyroute=on): IPv4 UDP capability check, HOST[:PORT] or udp://HOST[:PORT] of a UDP service that answers, port defaults to 53")
+	flag.StringVar(&conf.Strategy.Check6UDP, "check6udp", "",
+		"EXPERIMENTAL (requires familyroute=on): IPv6 UDP capability check, HOST[:PORT] or udp://HOST[:PORT] of a UDP service that answers, port defaults to 53")
 	flag.IntVar(&conf.Strategy.CheckInterval, "checkinterval", 30, "fowarder check interval(seconds)")
 	flag.IntVar(&conf.Strategy.CheckTimeout, "checktimeout", 10, "fowarder check timeout(seconds)")
 	flag.IntVar(&conf.Strategy.CheckTolerance, "checktolerance", 0, "fowarder check tolerance(ms), switch only when new_latency < old_latency - tolerance, only used in lha mode")

@@ -12,13 +12,18 @@ type LruCache struct {
 	head  *item
 	tail  *item
 	cache map[string]*item
-	store map[string][]byte
+	store map[string]*item
 }
 
 // item is the struct of cache item.
+//
+// note records where val came from ("203.0.113.53:53(udp) via DIRECT", "record"),
+// it is only used for logging. It lives on the item, not in a side table, so
+// that it can never outlive the answer it describes.
 type item struct {
 	key  string
 	val  []byte
+	note string
 	exp  int64
 	prev *item
 	next *item
@@ -34,23 +39,25 @@ func NewLruCache(size int) *LruCache {
 		head:  head,
 		tail:  tail,
 		cache: make(map[string]*item, size),
-		store: make(map[string][]byte),
+		store: make(map[string]*item),
 	}
 	c.cache[head.key], c.cache[tail.key] = head, tail
 	return c
 }
 
-// Get gets an item from cache.
-func (c *LruCache) Get(k string) (v []byte, expired bool) {
+// Get gets an item from cache, its provenance note, and reports whether the
+// item is expired.
+func (c *LruCache) Get(k string) (v []byte, note string, expired bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if v, ok := c.store[k]; ok {
-		return v, false
+	if it, ok := c.store[k]; ok {
+		return it.val, it.note, false
 	}
 
 	if it, ok := c.cache[k]; ok {
 		v = it.val
+		note = it.note
 		if it.exp < time.Now().Unix() {
 			expired = true
 		}
@@ -59,29 +66,30 @@ func (c *LruCache) Get(k string) (v []byte, expired bool) {
 	return
 }
 
-// Set sets an item with key, value, and ttl(seconds).
+// Set sets an item with key, value, ttl(seconds) and a provenance note.
 // if the ttl is zero, this item will be set and never be deleted.
-// if the key exists, update it with value and exp and move it to head.
+// if the key exists, update it with value, note and exp and move it to head.
 // if the key does not exist, put a new item to the cache's head.
 // finally, remove the tail if the cache is full.
-func (c *LruCache) Set(k string, v []byte, ttl int) {
+func (c *LruCache) Set(k string, v []byte, ttl int, note string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if ttl == 0 {
-		c.store[k] = v
+		c.store[k] = &item{key: k, val: v, note: note}
 		return
 	}
 
 	exp := time.Now().Add(time.Second * time.Duration(ttl)).Unix()
 	if it, ok := c.cache[k]; ok {
 		it.val = v
+		it.note = note
 		it.exp = exp
 		c.moveToHead(it)
 		return
 	}
 
-	c.putToHead(k, v, exp)
+	c.putToHead(k, v, note, exp)
 
 	// NOTE: the cache size will always >= 2,
 	// but it doesn't matter in our environment.
@@ -91,8 +99,8 @@ func (c *LruCache) Set(k string, v []byte, ttl int) {
 }
 
 // putToHead puts a new item to cache's head.
-func (c *LruCache) putToHead(k string, v []byte, exp int64) {
-	it := &item{key: k, val: v, exp: exp, prev: nil, next: c.head}
+func (c *LruCache) putToHead(k string, v []byte, note string, exp int64) {
+	it := &item{key: k, val: v, note: note, exp: exp, prev: nil, next: c.head}
 	it.prev = nil
 	it.next = c.head
 	c.head.prev = it

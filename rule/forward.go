@@ -1,6 +1,7 @@
 package rule
 
 import (
+	"errors"
 	"net"
 	"net/url"
 	"strconv"
@@ -26,7 +27,14 @@ type Forwarder struct {
 	failures    atomic.Uint32
 	latency     atomic.Int64
 	intface     string // local interface or ip address
+	group       string // name of the forwarder group (rule) this forwarder belongs to, log-only
 	handlers    []StatusHandler
+
+	families       [familySlots]familyState
+	familyMode     atomic.Bool
+	familyHandlers []func(*Forwarder, family)
+
+	familyUDPHandlers []func(*Forwarder, family)
 }
 
 // ForwarderFromURL parses `forward=` command value and returns a new forwarder.
@@ -108,6 +116,18 @@ func (f *Forwarder) Addr() string {
 	return f.addr
 }
 
+// GroupName returns the name of the forwarder group (rule file) this forwarder
+// belongs to, or "" when it was never attached to a named group. It exists so
+// that proxy.Describe can put the rule name on a connection log.
+func (f *Forwarder) GroupName() string {
+	return f.group
+}
+
+// SetGroup records which forwarder group the forwarder belongs to.
+func (f *Forwarder) SetGroup(name string) {
+	f.group = name
+}
+
 // URL returns the forwarder's full url.
 func (f *Forwarder) URL() string {
 	return f.url
@@ -127,11 +147,40 @@ func (f *Forwarder) AbsoluteURI() bool {
 
 // Dial dials to addr and returns conn.
 func (f *Forwarder) Dial(network, addr string) (c net.Conn, err error) {
+	fam := targetFamily(addr)
 	c, err = f.Dialer.Dial(network, addr)
-	if err != nil {
-		f.IncFailures()
+	if err != nil && !errors.Is(err, proxy.ErrNotSupported) {
+		if f.familyMode.Load() {
+			f.IncFailuresFor(fam)
+		} else {
+			f.IncFailures()
+		}
+	} else if err == nil && f.familyMode.Load() {
+		f.ResetFailuresFor(fam)
 	}
 	return c, err
+}
+
+// DialUDP connects to the given address.
+func (f *Forwarder) DialUDP(network, addr string) (pc net.PacketConn, err error) {
+	fam := targetFamily(addr)
+	pc, err = f.Dialer.DialUDP(network, addr)
+	if err != nil {
+		if errors.Is(err, proxy.ErrNotSupported) {
+			if f.familyMode.Load() {
+				f.SetFamilyStatusUDP(fam, familyStatusBad)
+			}
+		} else {
+			// Never IncFailures() here. A UDP dial failure says nothing about the
+			// TCP path, and the global counter is what disables a forwarder for
+			// every protocol - three flaky UDP ASSOCIATEs used to take a healthy
+			// TCP forwarder out of service.
+			f.IncFailuresForUDP(fam)
+		}
+	} else {
+		f.ResetFailuresForUDP(fam)
+	}
+	return pc, err
 }
 
 // Failures returns the failuer count of forwarder.
@@ -157,6 +206,235 @@ func (f *Forwarder) IncFailures() {
 // AddHandler adds a custom handler to handle the status change event.
 func (f *Forwarder) AddHandler(h StatusHandler) {
 	f.handlers = append(f.handlers, h)
+}
+
+// AddFamilyHandler adds a custom handler to handle an address-family change.
+func (f *Forwarder) AddFamilyHandler(h func(*Forwarder, family)) {
+	f.familyHandlers = append(f.familyHandlers, h)
+}
+
+// SetFamilyMode reports whether per-family state is used for failures.
+func (f *Forwarder) SetFamilyMode(mode bool) {
+	f.familyMode.Store(mode)
+}
+
+// FamilyMode returns whether per-family state is used for failures.
+func (f *Forwarder) FamilyMode() bool {
+	return f.familyMode.Load()
+}
+
+// FamilyStatus returns the probe status of the given family.
+func (f *Forwarder) FamilyStatus(fam family) uint32 {
+	idx := familyIndex(fam)
+	if idx < 0 {
+		return familyStatusUnknown
+	}
+	return f.families[idx].status.Load()
+}
+
+// FamilyUsable reports whether the given family is not known to be broken.
+func (f *Forwarder) FamilyUsable(fam family) bool {
+	if fam == familyAny {
+		return f.FamilyStatus(familyV4) != familyStatusBad ||
+			f.FamilyStatus(familyV6) != familyStatusBad
+	}
+	return f.FamilyStatus(fam) != familyStatusBad
+}
+
+// usableFor is FamilyUsable / FamilyUsableUDP selected by transport, so the
+// group can build its TCP and UDP available lists with one code path.
+func (f *Forwarder) usableFor(fam family, udp bool) bool {
+	if udp {
+		return f.FamilyUsableUDP(fam)
+	}
+	return f.FamilyUsable(fam)
+}
+
+// statusFor is FamilyStatus / FamilyStatusUDP selected by transport.
+func (f *Forwarder) statusFor(fam family, udp bool) uint32 {
+	if udp {
+		return f.FamilyStatusUDP(fam)
+	}
+	return f.FamilyStatus(fam)
+}
+
+// SetFamilyStatus records a probe result and notifies the group.
+func (f *Forwarder) SetFamilyStatus(fam family, status uint32) {
+	idx := familyIndex(fam)
+	if idx < 0 {
+		return
+	}
+
+	old := f.families[idx].status.Swap(status)
+	if old == status {
+		return
+	}
+
+	if status == familyStatusOK {
+		f.families[idx].failures.Store(0)
+		f.Enable()
+	} else if status == familyStatusBad &&
+		f.FamilyStatus(familyV4) == familyStatusBad &&
+		f.FamilyStatus(familyV6) == familyStatusBad {
+		f.Disable()
+	}
+
+	for _, h := range f.familyHandlers {
+		h(f, fam)
+	}
+}
+
+// SetFamilyLatency records the latency measured for the given family.
+func (f *Forwarder) SetFamilyLatency(fam family, latency int64) {
+	idx := familyIndex(fam)
+	if idx < 0 {
+		return
+	}
+	f.families[idx].latency.Store(latency)
+}
+
+// LatencyFor returns the latency measured for the given family.
+func (f *Forwarder) LatencyFor(fam family) int64 {
+	idx := familyIndex(fam)
+	if idx < 0 {
+		return f.Latency()
+	}
+	return f.families[idx].latency.Load()
+}
+
+// IncFailuresFor increases the failure count of the given family by 1.
+func (f *Forwarder) IncFailuresFor(fam family) {
+	if !f.familyMode.Load() || fam == familyAny {
+		f.IncFailures()
+		return
+	}
+
+	idx := familyIndex(fam)
+	if idx < 0 {
+		f.IncFailures()
+		return
+	}
+
+	failures := f.families[idx].failures.Add(1)
+	if f.MaxFailures() == 0 {
+		return
+	}
+
+	if failures == f.MaxFailures() {
+		log.F("[forwarder] %s(%d) reaches %s maxfailures: %d",
+			f.addr, f.Priority(), fam, f.MaxFailures())
+		f.SetFamilyStatus(fam, familyStatusBad)
+	}
+}
+
+// ResetFailuresFor clears the failure count of the given family.
+func (f *Forwarder) ResetFailuresFor(fam family) {
+	idx := familyIndex(fam)
+	if idx < 0 {
+		f.failures.Store(0)
+		return
+	}
+	f.families[idx].failures.Store(0)
+}
+
+// AddFamilyUDPHandler adds a handler for an address-family UDP change.
+func (f *Forwarder) AddFamilyUDPHandler(h func(*Forwarder, family)) {
+	f.familyUDPHandlers = append(f.familyUDPHandlers, h)
+}
+
+// FamilyStatusUDP returns the UDP probe status of the given family.
+func (f *Forwarder) FamilyStatusUDP(fam family) uint32 {
+	idx := familyIndex(fam)
+	if idx < 0 {
+		return familyStatusUnknown
+	}
+	return f.families[idx].udpStatus.Load()
+}
+
+// FamilyUsableUDP reports whether the given family is not known to be broken for UDP.
+func (f *Forwarder) FamilyUsableUDP(fam family) bool {
+	if fam == familyAny {
+		return f.FamilyStatusUDP(familyV4) != familyStatusBad ||
+			f.FamilyStatusUDP(familyV6) != familyStatusBad
+	}
+	return f.FamilyStatusUDP(fam) != familyStatusBad
+}
+
+// SetFamilyStatusUDP records a UDP probe result and notifies the group.
+//
+// Unlike SetFamilyStatus it never touches Enabled(): a forwarder with no UDP
+// path is still a perfectly good TCP forwarder, and disabling it here would
+// take TCP traffic down with it.
+func (f *Forwarder) SetFamilyStatusUDP(fam family, status uint32) {
+	idx := familyIndex(fam)
+	if idx < 0 {
+		return
+	}
+
+	old := f.families[idx].udpStatus.Swap(status)
+	if old == status {
+		return
+	}
+
+	if status == familyStatusOK {
+		f.families[idx].udpFailures.Store(0)
+	}
+
+	for _, h := range f.familyUDPHandlers {
+		h(f, fam)
+	}
+}
+
+// SetFamilyLatencyUDP records the latency measured for the given family.
+func (f *Forwarder) SetFamilyLatencyUDP(fam family, latency int64) {
+	idx := familyIndex(fam)
+	if idx < 0 {
+		return
+	}
+	f.families[idx].udpLatency.Store(latency)
+}
+
+// LatencyForUDP returns the UDP latency measured for the given family.
+func (f *Forwarder) LatencyForUDP(fam family) int64 {
+	idx := familyIndex(fam)
+	if idx < 0 {
+		return f.Latency()
+	}
+	return f.families[idx].udpLatency.Load()
+}
+
+// IncFailuresForUDP increases the UDP failure count of the given family by 1.
+//
+// It is deliberately independent of familyMode: even a group with no family
+// check configured must not let UDP failures reach the global counter that
+// disables a forwarder for TCP.
+func (f *Forwarder) IncFailuresForUDP(fam family) {
+	idx := familyIndex(fam)
+	if idx < 0 {
+		// A domain target has no family to attribute the failure to; counting it
+		// against a family would be a guess.
+		return
+	}
+
+	failures := f.families[idx].udpFailures.Add(1)
+	if f.MaxFailures() == 0 {
+		return
+	}
+
+	if failures == f.MaxFailures() {
+		log.F("[forwarder] %s(%d) reaches %s UDP maxfailures: %d",
+			f.addr, f.Priority(), fam, f.MaxFailures())
+		f.SetFamilyStatusUDP(fam, familyStatusBad)
+	}
+}
+
+// ResetFailuresForUDP clears the UDP failure count of the given family.
+func (f *Forwarder) ResetFailuresForUDP(fam family) {
+	idx := familyIndex(fam)
+	if idx < 0 {
+		return
+	}
+	f.families[idx].udpFailures.Store(0)
 }
 
 // Enable the forwarder.

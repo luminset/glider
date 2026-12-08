@@ -50,7 +50,9 @@ func NewProxy(mainForwarders []string, mainStrategy *Strategy, rules []*Config) 
 		}
 	}
 
-	direct := NewFwdrGroup("", nil, mainStrategy)
+	// Named "direct" (the same key it is stored under below) so that logs can
+	// tell this fallback group apart from the main one.
+	direct := NewFwdrGroup("direct", nil, mainStrategy)
 	rd.domainMap.Store("direct", direct)
 
 	// if there's any forwarder defined in main config, make sure they will be accessed directly.
@@ -72,13 +74,41 @@ func NewProxy(mainForwarders []string, mainStrategy *Strategy, rules []*Config) 
 }
 
 // Dial dials to targer addr and return a conn.
+//
+// EXPERIMENTAL family-aware routing: a probe verdict is advisory only. When a
+// probed family has no available forwarder we log and continue; returning an
+// error here used to make a literal-IP connection fail before any dial was
+// attempted, even though the disabled fallback would have worked.
 func (p *Proxy) Dial(network, addr string) (net.Conn, proxy.Dialer, error) {
-	return p.findDialer(addr).Dial(network, addr)
+	group := p.findDialer(addr)
+	if fam := targetFamily(addr); fam != familyAny && !group.SupportsFamily(fam) {
+		log.F("[rule] %s %s: no %s-capable forwarder (EXPERIMENTAL family routing, fail-open); trying group anyway",
+			group.name, addr, fam)
+	}
+	return group.Dial(network, addr)
 }
 
 // DialUDP connects to the given address via the proxy.
+//
+// EXPERIMENTAL family-aware routing: same advisory gate as Dial. A UDP probe
+// failure must not turn a working literal-IP UDP destination into an immediate
+// error before the group gets a chance to use its disabled fallback.
 func (p *Proxy) DialUDP(network, addr string) (pc net.PacketConn, dialer proxy.UDPDialer, err error) {
-	return p.findDialer(addr).DialUDP(network, addr)
+	group := p.findDialer(addr)
+	// Gate on the UDP capability, not the TCP one: a forwarder that carries TCP
+	// can still be a black hole for UDP.
+	if fam := targetFamily(addr); fam != familyAny && !group.SupportsFamilyUDP(fam) {
+		log.F("[rule] %s %s: no %s UDP-capable forwarder (EXPERIMENTAL family routing, fail-open); trying group anyway",
+			group.name, addr, fam)
+	}
+	return group.DialUDP(network, addr)
+}
+
+// SupportsIPv6For reports whether the group selected for dst has any usable
+// IPv6 forwarder. It is used by the DNS server to suppress AAAA answers when
+// there is no way to carry IPv6 traffic.
+func (p *Proxy) SupportsIPv6For(dst string) bool {
+	return p.findDialer(dst).SupportsFamily(familyV6)
 }
 
 // findDialer returns a dialer by dstAddr according to rule.
@@ -147,6 +177,11 @@ func (p *Proxy) NextDialer(dstAddr string) proxy.Dialer {
 func (p *Proxy) Record(dialer proxy.Dialer, success bool) {
 	if fwdr, ok := dialer.(*Forwarder); ok {
 		if !success {
+			// Relay errors cannot be attributed to one address family; the
+			// per-family dial path already accounts for dial failures.
+			if fwdr.FamilyMode() {
+				return
+			}
 			fwdr.IncFailures()
 			return
 		}
