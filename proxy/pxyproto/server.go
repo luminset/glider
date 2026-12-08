@@ -62,13 +62,18 @@ func (s *PxyProtoServer) ListenAndServe() {
 			continue
 		}
 
-		go s.Serve(c)
+		proxy.KeepAlive(c)
+		go proxy.ServeSafe("pxyproto", c, s.Serve)
 	}
 }
 
 // Serve serves a connection.
 func (s *PxyProtoServer) Serve(cc net.Conn) {
+	// The PROXY header is the first thing on the wire. Bound the wait for it so
+	// a silent client cannot hold a connection and a goroutine indefinitely.
+	clearDeadline := proxy.HandshakeDeadline(cc, proxy.HandshakeTimeout)
 	c, err := newServerConn(cc)
+	clearDeadline()
 	if err != nil {
 		log.F("[pxyproto] parse header failed, error: %v", err)
 		cc.Close()

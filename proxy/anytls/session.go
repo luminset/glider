@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/nadoo/glider/proxy"
 )
 
 type session struct {
@@ -63,12 +65,14 @@ func newSession(conn net.Conn) *session {
 		writeWake: make(chan struct{}, 1),
 	}
 	s.nextID.Store(1)
-	go s.writeLoop()
+	// Frames are shared by every stream in the session. Isolate panics so a
+	// malformed frame from one client cannot crash the whole process.
+	go proxy.Guard("anytls-write-loop", func() { s.writeLoop() })
 	return s
 }
 
 func (s *session) start() {
-	go s.readLoop()
+	go proxy.Guard("anytls-read-loop", func() { s.readLoop() })
 }
 
 func (s *session) acceptStream() (*stream, error) {

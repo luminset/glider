@@ -58,7 +58,7 @@ func (s *vsock) ListenAndServe() {
 			continue
 		}
 
-		go s.Serve(c)
+		go proxy.ServeSafe("vsock", c, s.Serve)
 	}
 }
 
@@ -73,16 +73,16 @@ func (s *vsock) Serve(c net.Conn) {
 
 	rc, dialer, err := s.proxy.Dial("tcp", "")
 	if err != nil {
-		log.F("[vsock] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), s.addr, dialer.Addr(), err)
+		log.F("[vsock] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), s.addr, proxy.Describe(dialer), err)
 		s.proxy.Record(dialer, false)
 		return
 	}
 	defer rc.Close()
 
-	log.F("[vsock] %s <-> %s", c.RemoteAddr(), dialer.Addr())
+	log.F("[vsock] %s <-> %s", c.RemoteAddr(), proxy.Describe(dialer))
 
 	if err = proxy.Relay(c, rc); err != nil {
-		log.F("[vsock] %s <-> %s, relay error: %v", c.RemoteAddr(), dialer.Addr(), err)
+		log.F("[vsock] %s <-> %s, relay error: %v", c.RemoteAddr(), proxy.Describe(dialer), err)
 		// record remote conn failure only
 		if !strings.Contains(err.Error(), s.addr) {
 			s.proxy.Record(dialer, false)

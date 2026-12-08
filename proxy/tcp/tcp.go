@@ -66,30 +66,32 @@ func (s *TCP) ListenAndServe() {
 			continue
 		}
 
-		go s.Serve(c)
+		proxy.KeepAlive(c)
+		go proxy.ServeSafe("tcp", c, s.Serve)
 	}
 }
 
 // Serve serves a connection.
+//
+// This is a raw tunnel with no protocol header to parse, so there is no
+// handshake deadline here: a legitimate tunnel may stay idle for a long time
+// and a read deadline would break it. Health is covered by the TCP keep-alive
+// armed at accept time and by the relay's own error handling.
 func (s *TCP) Serve(c net.Conn) {
 	defer c.Close()
 
-	if c, ok := c.(*net.TCPConn); ok {
-		c.SetKeepAlive(true)
-	}
-
 	rc, dialer, err := s.proxy.Dial("tcp", "")
 	if err != nil {
-		log.F("[tcp] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), s.addr, dialer.Addr(), err)
+		log.F("[tcp] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), s.addr, proxy.Describe(dialer), err)
 		s.proxy.Record(dialer, false)
 		return
 	}
 	defer rc.Close()
 
-	log.F("[tcp] %s <-> %s", c.RemoteAddr(), dialer.Addr())
+	log.F("[tcp] %s <-> %s via %s", c.RemoteAddr(), s.addr, proxy.Describe(dialer))
 
 	if err = proxy.Relay(c, rc); err != nil {
-		log.F("[tcp] %s <-> %s, relay error: %v", c.RemoteAddr(), dialer.Addr(), err)
+		log.F("[tcp] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), s.addr, proxy.Describe(dialer), err)
 		// record remote conn failure only
 		if !strings.Contains(err.Error(), s.addr) {
 			s.proxy.Record(dialer, false)

@@ -10,6 +10,8 @@ import (
 	"net/netip"
 	"sync"
 	"time"
+
+	"github.com/nadoo/glider/proxy"
 )
 
 // Pool is a dhcp pool.
@@ -42,7 +44,7 @@ func NewPool(lease time.Duration, start, end netip.Addr) (*Pool, error) {
 	}
 
 	p := &Pool{items: items, lease: lease}
-	go func() {
+	go proxy.Guard("dhcpd-lease-expiry", func() {
 		for now := range time.Tick(time.Second) {
 			p.mutex.Lock()
 			for i := range len(items) {
@@ -53,7 +55,7 @@ func NewPool(lease time.Duration, start, end netip.Addr) (*Pool, error) {
 			}
 			p.mutex.Unlock()
 		}
-	}()
+	})
 
 	return p, nil
 }

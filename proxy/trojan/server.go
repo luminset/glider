@@ -75,7 +75,8 @@ func (s *Trojan) ListenAndServe() {
 			continue
 		}
 
-		go s.Serve(c)
+		proxy.KeepAlive(c)
+		go proxy.ServeSafe("trojan", c, s.Serve)
 	}
 }
 
@@ -84,6 +85,11 @@ func (s *Trojan) Serve(c net.Conn) {
 	if c, ok := c.(*net.TCPConn); ok {
 		c.SetKeepAlive(true)
 	}
+
+	// Covers the optional TLS handshake and the trojan header. Fallback and
+	// relay run with no deadline once the handshake phase has completed.
+	clearDeadline := proxy.HandshakeDeadline(c, proxy.HandshakeTimeout)
+	defer clearDeadline()
 
 	if s.withTLS {
 		tlsConn := tls.Server(c, s.tlsConfig)
@@ -100,6 +106,7 @@ func (s *Trojan) Serve(c net.Conn) {
 	defer pool.PutBytesBuffer(headBuf)
 
 	cmd, target, err := s.readHeader(io.TeeReader(c, headBuf))
+	clearDeadline()
 	if err != nil {
 		// log.F("[trojan] verify header from %s error: %v", c.RemoteAddr(), err)
 		if s.fallback != "" {
@@ -113,7 +120,7 @@ func (s *Trojan) Serve(c net.Conn) {
 
 	if cmd == socks.CmdUDPAssociate {
 		// there is no upstream proxy, just serve it
-		if dialer.Addr() == "DIRECT" {
+		if proxy.DialerAddr(dialer) == "DIRECT" {
 			s.ServeUoT(c, target)
 			return
 		}
@@ -122,15 +129,15 @@ func (s *Trojan) Serve(c net.Conn) {
 
 	rc, err := dialer.Dial(network, target.String())
 	if err != nil {
-		log.F("[trojan] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), target, dialer.Addr(), err)
+		log.F("[trojan] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), target, proxy.Describe(dialer), err)
 		return
 	}
 	defer rc.Close()
 
-	log.F("[trojan] %s <-> %s via %s", c.RemoteAddr(), target, dialer.Addr())
+	log.F("[trojan] %s <-> %s via %s", c.RemoteAddr(), target, proxy.Describe(dialer))
 
 	if err = proxy.Relay(c, rc); err != nil {
-		log.F("[trojan] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), target, dialer.Addr(), err)
+		log.F("[trojan] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), target, proxy.Describe(dialer), err)
 		// record remote conn failure only
 		if !strings.Contains(err.Error(), s.addr) {
 			s.proxy.Record(dialer, false)
@@ -143,7 +150,7 @@ func (s *Trojan) serveFallback(c net.Conn, tgt string, headBuf *bytes.Buffer) {
 	dialer := s.proxy.NextDialer(tgt)
 	rc, err := dialer.Dial("tcp", tgt)
 	if err != nil {
-		log.F("[trojan-fallback] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), tgt, dialer.Addr(), err)
+		log.F("[trojan-fallback] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), tgt, proxy.Describe(dialer), err)
 		return
 	}
 	defer rc.Close()
@@ -154,10 +161,10 @@ func (s *Trojan) serveFallback(c net.Conn, tgt string, headBuf *bytes.Buffer) {
 		return
 	}
 
-	log.F("[trojan-fallback] %s <-> %s via %s", c.RemoteAddr(), tgt, dialer.Addr())
+	log.F("[trojan-fallback] %s <-> %s via %s", c.RemoteAddr(), tgt, proxy.Describe(dialer))
 
 	if err = proxy.Relay(c, rc); err != nil {
-		log.F("[trojan-fallback] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), tgt, dialer.Addr(), err)
+		log.F("[trojan-fallback] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), tgt, proxy.Describe(dialer), err)
 	}
 }
 
@@ -204,6 +211,8 @@ func (s *Trojan) ServeUoT(c net.Conn, tgt socks.Addr) {
 	pc := NewPktConn(c, tgt)
 	log.F("[trojan] %s <-UoT-> %s <-> %s", c.RemoteAddr(), lc.LocalAddr(), tgt)
 
-	go proxy.CopyUDP(lc, nil, pc, 2*time.Minute, 5*time.Second)
+	go proxy.Guard("trojan-uot-return", func() {
+		proxy.CopyUDP(lc, nil, pc, 2*time.Minute, 5*time.Second)
+	})
 	proxy.CopyUDP(pc, nil, lc, 2*time.Minute, 5*time.Second)
 }

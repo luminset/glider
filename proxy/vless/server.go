@@ -36,7 +36,8 @@ func (s *VLess) ListenAndServe() {
 			continue
 		}
 
-		go s.Serve(c)
+		proxy.KeepAlive(c)
+		go proxy.ServeSafe("vless", c, s.Serve)
 	}
 }
 
@@ -51,7 +52,12 @@ func (s *VLess) Serve(c net.Conn) {
 	headBuf := pool.GetBytesBuffer()
 	defer pool.PutBytesBuffer(headBuf)
 
+	// The VLESS request header must arrive before the connection can be
+	// relayed. Bound that wait, then clear before fallback or relay.
+	clearDeadline := proxy.HandshakeDeadline(c, proxy.HandshakeTimeout)
+	defer clearDeadline()
 	cmd, target, err := s.readHeader(io.TeeReader(c, headBuf))
+	clearDeadline()
 	if err != nil {
 		// log.F("[vless] verify header from %s error: %v", c.RemoteAddr(), err)
 		if s.fallback != "" {
@@ -67,7 +73,7 @@ func (s *VLess) Serve(c net.Conn) {
 
 	if cmd == CmdUDP {
 		// there is no upstream proxy, just serve it
-		if dialer.Addr() == "DIRECT" {
+		if proxy.DialerAddr(dialer) == "DIRECT" {
 			s.ServeUoT(c, target)
 			return
 		}
@@ -76,15 +82,15 @@ func (s *VLess) Serve(c net.Conn) {
 
 	rc, err := dialer.Dial(network, target)
 	if err != nil {
-		log.F("[vless] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), target, dialer.Addr(), err)
+		log.F("[vless] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), target, proxy.Describe(dialer), err)
 		return
 	}
 	defer rc.Close()
 
-	log.F("[vless] %s <-> %s via %s", c.RemoteAddr(), target, dialer.Addr())
+	log.F("[vless] %s <-> %s via %s", c.RemoteAddr(), target, proxy.Describe(dialer))
 
 	if err = proxy.Relay(c, rc); err != nil {
-		log.F("[vless] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), target, dialer.Addr(), err)
+		log.F("[vless] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), target, proxy.Describe(dialer), err)
 		// record remote conn failure only
 		if !strings.Contains(err.Error(), s.addr) {
 			s.proxy.Record(dialer, false)
@@ -97,7 +103,7 @@ func (s *VLess) serveFallback(c net.Conn, tgt string, headBuf *bytes.Buffer) {
 	dialer := s.proxy.NextDialer(tgt)
 	rc, err := dialer.Dial("tcp", tgt)
 	if err != nil {
-		log.F("[vless-fallback] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), tgt, dialer.Addr(), err)
+		log.F("[vless-fallback] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), tgt, proxy.Describe(dialer), err)
 		return
 	}
 	defer rc.Close()
@@ -108,10 +114,10 @@ func (s *VLess) serveFallback(c net.Conn, tgt string, headBuf *bytes.Buffer) {
 		return
 	}
 
-	log.F("[vless-fallback] %s <-> %s via %s", c.RemoteAddr(), tgt, dialer.Addr())
+	log.F("[vless-fallback] %s <-> %s via %s", c.RemoteAddr(), tgt, proxy.Describe(dialer))
 
 	if err = proxy.Relay(c, rc); err != nil {
-		log.F("[vless-fallback] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), tgt, dialer.Addr(), err)
+		log.F("[vless-fallback] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), tgt, proxy.Describe(dialer), err)
 	}
 }
 
@@ -165,7 +171,9 @@ func (s *VLess) ServeUoT(c net.Conn, tgt string) {
 	pc := NewPktConn(c, tgtAddr)
 	log.F("[vless] %s <-UoT-> %s <-> %s", c.RemoteAddr(), rc.LocalAddr(), tgt)
 
-	go proxy.CopyUDP(rc, nil, pc, 2*time.Minute, 5*time.Second)
+	go proxy.Guard("vless-uot-return", func() {
+		proxy.CopyUDP(rc, nil, pc, 2*time.Minute, 5*time.Second)
+	})
 	proxy.CopyUDP(pc, nil, rc, 2*time.Minute, 5*time.Second)
 }
 

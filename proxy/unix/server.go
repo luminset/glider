@@ -38,7 +38,7 @@ func NewUnixServer(s string, p proxy.Proxy) (proxy.Server, error) {
 
 // ListenAndServe serves requests.
 func (s *Unix) ListenAndServe() {
-	go s.ListenAndServeUDP()
+	go proxy.Guard("unixu-listen", func() { s.ListenAndServeUDP() })
 	s.ListenAndServeTCP()
 }
 
@@ -61,7 +61,7 @@ func (s *Unix) ListenAndServeTCP() {
 			continue
 		}
 
-		go s.Serve(c)
+		go proxy.ServeSafe("unix", c, s.Serve)
 	}
 }
 
@@ -76,16 +76,16 @@ func (s *Unix) Serve(c net.Conn) {
 
 	rc, dialer, err := s.proxy.Dial("unix", "")
 	if err != nil {
-		log.F("[unix] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), s.addr, dialer.Addr(), err)
+		log.F("[unix] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), s.addr, proxy.Describe(dialer), err)
 		s.proxy.Record(dialer, false)
 		return
 	}
 	defer rc.Close()
 
-	log.F("[unix] %s <-> %s", c.RemoteAddr(), dialer.Addr())
+	log.F("[unix] %s <-> %s", c.RemoteAddr(), proxy.Describe(dialer))
 
 	if err = proxy.Relay(c, rc); err != nil {
-		log.F("[unix] %s <-> %s, relay error: %v", c.RemoteAddr(), dialer.Addr(), err)
+		log.F("[unix] %s <-> %s, relay error: %v", c.RemoteAddr(), proxy.Describe(dialer), err)
 		// record remote conn failure only
 		if !strings.Contains(err.Error(), s.addr) {
 			s.proxy.Record(dialer, false)
@@ -130,7 +130,7 @@ func (s *Unix) ServePacket(pc net.PacketConn) {
 		if !ok || v == nil {
 			session = newSession(sessionKey, srcAddr, pc)
 			nm.Store(sessionKey, session)
-			go s.serveSession(session)
+			go proxy.Guard("unixu", func() { s.serveSession(session) })
 		} else {
 			session = v.(*Session)
 		}
@@ -148,13 +148,13 @@ func (s *Unix) serveSession(session *Session) {
 	}
 	defer dstPC.Close()
 
-	go func() {
+	go proxy.Guard("unixu-copy", func() {
 		proxy.CopyUDP(session.srcPC, session.src, dstPC, 2*time.Minute, 5*time.Second)
 		nm.Delete(session.key)
 		close(session.finCh)
-	}()
+	})
 
-	log.F("[unix] %s <-> %s", session.src, dialer.Addr())
+	log.F("[unix] %s <-> %s", session.src, proxy.Describe(dialer))
 
 	for {
 		select {

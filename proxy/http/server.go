@@ -36,20 +36,22 @@ func (s *HTTP) ListenAndServe() {
 			continue
 		}
 
-		go s.Serve(c)
+		proxy.KeepAlive(c)
+		go proxy.ServeSafe("http", c, s.Serve)
 	}
 }
 
 // Serve serves a connection.
 func (s *HTTP) Serve(cc net.Conn) {
-	if c, ok := cc.(*net.TCPConn); ok {
-		c.SetKeepAlive(true)
-	}
-
 	c := proxy.NewConn(cc)
 	defer c.Close()
 
+	// Bound the request-head read, then drop the deadline again so neither the
+	// body relay nor the CONNECT tunnel below is cut short by it.
+	clearDeadline := proxy.HandshakeDeadline(c, proxy.HandshakeTimeout)
 	req, err := parseRequest(c.Reader())
+	clearDeadline()
+
 	if err != nil {
 		log.F("[http] can not parse request from %s, error: %v", c.RemoteAddr(), err)
 		texts := enTexts
@@ -109,7 +111,7 @@ func dialerAddr(d proxy.Dialer) string {
 	if d == nil {
 		return ""
 	}
-	return d.Addr()
+	return proxy.Describe(d)
 }
 
 func (s *HTTP) servHTTPS(r *request, c net.Conn) {
@@ -157,17 +159,17 @@ func (s *HTTP) servHTTPS(r *request, c net.Conn) {
 		} else {
 			sendPlainError(c, r.proto, "502 ERROR")
 		}
-		log.F("[https] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), r.uri, dialer.Addr(), err)
+		log.F("[https] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), r.uri, proxy.Describe(dialer), err)
 		return
 	}
 	defer rc.Close()
 
 	io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n")
 
-	log.F("[https] %s <-> %s via %s", c.RemoteAddr(), r.uri, dialer.Addr())
+	log.F("[https] %s <-> %s via %s", c.RemoteAddr(), r.uri, proxy.Describe(dialer))
 
 	if err = proxy.Relay(c, rc); err != nil {
-		log.F("[https] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), r.uri, dialer.Addr(), err)
+		log.F("[https] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), r.uri, proxy.Describe(dialer), err)
 		// record remote conn failure only
 		if !strings.Contains(err.Error(), s.addr) {
 			s.proxy.Record(dialer, false)
@@ -187,7 +189,7 @@ func (s *HTTP) servHTTP(req *request, c *proxy.Conn) {
 	rc, dialer, err := s.proxy.Dial("tcp", req.target)
 
 	if headerLogEnabled("request") {
-		log.F("[http] %s <-> %s via %s", c.RemoteAddr(), req.target, dialer.Addr())
+		log.F("[http] %s <-> %s via %s", c.RemoteAddr(), req.target, proxy.Describe(dialer))
 		log.F("%s", formatHeaders("REQUEST header (client -> proxy)",
 			c.RemoteAddr().String(),
 			req.method+" "+req.uri+" "+req.proto, req.rawHeader))
@@ -236,7 +238,7 @@ func (s *HTTP) servHTTP(req *request, c *proxy.Conn) {
 		} else {
 			sendPlainError(c, req.proto, "502 ERROR")
 		}
-		log.F("[http] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), req.target, dialer.Addr(), err)
+		log.F("[http] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), req.target, proxy.Describe(dialer), err)
 		return
 	}
 	defer rc.Close()
@@ -283,13 +285,13 @@ func (s *HTTP) servHTTP(req *request, c *proxy.Conn) {
 	// c 的缓冲读取器在 servHTTP 返回后会被归还到连接池，因此这个协程必须在归还前结束，
 	// 否则另一个连接的读会复用同一块缓冲区，造成跨连接的数据串扰。
 	bodyDone := make(chan struct{})
-	go func() {
+	go proxy.Guard("http-body", func() {
 		defer close(bodyDone)
 		if _, err := c.Reader().Peek(1); err == nil {
 			proxy.Copy(rc, c)
 			rc.SetDeadline(time.Now())
 		}
-	}()
+	})
 	defer func() {
 		// 给两侧都设期限，才能保证协程一定退出：它可能阻塞在读 c，
 		// 也可能阻塞在写 rc（远端已不再读取请求体）——只解一侧会死等。
@@ -379,7 +381,7 @@ func (s *HTTP) servHTTP(req *request, c *proxy.Conn) {
 	}
 
 	if headerLogEnabled("response") {
-		log.F("[http] %s <-> %s via %s", c.RemoteAddr(), req.target, dialer.Addr())
+		log.F("[http] %s <-> %s via %s", c.RemoteAddr(), req.target, proxy.Describe(dialer))
 		log.F("%s", formatHeaders("RESPONSE header (server -> proxy)",
 			c.RemoteAddr().String(),
 			proto+" "+code+" "+status, header))
@@ -392,7 +394,7 @@ func (s *HTTP) servHTTP(req *request, c *proxy.Conn) {
 	writeStartLine(buf, proto, code, status)
 	writeHeaders(buf, header)
 
-	log.F("[http] %s <-> %s via %s", c.RemoteAddr(), req.target, dialer.Addr())
+	log.F("[http] %s <-> %s via %s", c.RemoteAddr(), req.target, proxy.Describe(dialer))
 	c.Write(buf.Bytes())
 
 	proxy.Copy(c, r)

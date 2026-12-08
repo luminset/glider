@@ -22,7 +22,7 @@ func NewSSServer(s string, p proxy.Proxy) (proxy.Server, error) {
 
 // ListenAndServe serves ss requests.
 func (s *SS) ListenAndServe() {
-	go s.ListenAndServeUDP()
+	go proxy.Guard("ssu-listen", func() { s.ListenAndServeUDP() })
 	s.ListenAndServeTCP()
 }
 
@@ -42,7 +42,8 @@ func (s *SS) ListenAndServeTCP() {
 			log.F("[ss] failed to accept: %v", err)
 			continue
 		}
-		go s.Serve(c)
+		proxy.KeepAlive(c)
+		go proxy.ServeSafe("ss", c, s.Serve)
 	}
 
 }
@@ -57,7 +58,10 @@ func (s *SS) Serve(c net.Conn) {
 
 	sc := s.StreamConn(c)
 
+	// The encrypted target address is the first payload on the wire.
+	clearDeadline := proxy.HandshakeDeadline(c, proxy.HandshakeTimeout)
 	tgt, err := socks.ReadAddr(sc)
+	clearDeadline()
 	if err != nil {
 		log.F("[ss] %s <-> target error: %v", c.RemoteAddr(), err)
 		proxy.Copy(io.Discard, c) // https://github.com/nadoo/glider/issues/180
@@ -67,15 +71,15 @@ func (s *SS) Serve(c net.Conn) {
 	dialer := s.proxy.NextDialer(tgt.String())
 	rc, err := dialer.Dial("tcp", tgt.String())
 	if err != nil {
-		log.F("[ss] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), tgt, dialer.Addr(), err)
+		log.F("[ss] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), tgt, proxy.Describe(dialer), err)
 		return
 	}
 	defer rc.Close()
 
-	log.F("[ss] %s <-> %s via %s", c.RemoteAddr(), tgt, dialer.Addr())
+	log.F("[ss] %s <-> %s via %s", c.RemoteAddr(), tgt, proxy.Describe(dialer))
 
 	if err = proxy.Relay(sc, rc); err != nil {
-		log.F("[ss] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), tgt, dialer.Addr(), err)
+		log.F("[ss] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), tgt, proxy.Describe(dialer), err)
 		// record remote conn failure only
 		if !strings.Contains(err.Error(), s.addr) {
 			s.proxy.Record(dialer, false)
@@ -117,7 +121,7 @@ func (s *SS) ServePacket(pc net.PacketConn) {
 		if !ok || v == nil {
 			session = newSession(sessionKey, srcAddr, dstAddr, c)
 			nm.Store(sessionKey, session)
-			go s.serveSession(session)
+			go proxy.Guard("ssu", func() { s.serveSession(session) })
 		} else {
 			session = v.(*Session)
 		}
@@ -135,13 +139,13 @@ func (s *SS) serveSession(session *Session) {
 	}
 	defer dstPC.Close()
 
-	go func() {
+	go proxy.Guard("ssu-copy", func() {
 		proxy.CopyUDP(session.srcPC, nil, dstPC, 2*time.Minute, 5*time.Second)
 		nm.Delete(session.key)
 		close(session.finCh)
-	}()
+	})
 
-	log.F("[ssu] %s <-> %s via %s", session.src, session.dst, dialer.Addr())
+	log.F("[ssu] %s <-> %s via %s", session.src, session.dst, proxy.Describe(dialer))
 
 	for {
 		select {

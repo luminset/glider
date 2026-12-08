@@ -56,7 +56,7 @@ func NewMixedServer(s string, p proxy.Proxy) (proxy.Server, error) {
 
 // ListenAndServe listens on server's addr and serves connections.
 func (m *Mixed) ListenAndServe() {
-	go m.socks5Server.ListenAndServeUDP()
+	go proxy.Guard("mixed-u-listen", func() { m.socks5Server.ListenAndServeUDP() })
 
 	l, err := net.Listen("tcp", m.addr)
 	if err != nil {
@@ -73,18 +73,32 @@ func (m *Mixed) ListenAndServe() {
 			continue
 		}
 
-		go m.Serve(c)
+		proxy.KeepAlive(c)
+		go proxy.ServeSafe("mixed", c, m.Serve)
 	}
 }
 
 // Serve serves connections.
 func (m *Mixed) Serve(c net.Conn) {
 	conn := proxy.NewConn(c)
-	if head, err := conn.Peek(1); err == nil {
-		if head[0] == socks5.Version {
-			m.socks5Server.Serve(conn)
-			return
-		}
+
+	// The first byte decides which protocol parser gets the connection. Bound
+	// this peek as a handshake step: a client that connects and never sends a
+	// byte must not pin the goroutine. Clear it before delegating, since the
+	// chosen parser arms its own handshake deadline.
+	clearDeadline := proxy.HandshakeDeadline(conn, proxy.HandshakeTimeout)
+	head, err := conn.Peek(1)
+	clearDeadline()
+	if err != nil {
+		// No first byte within the handshake window: close here instead of
+		// handing the connection to the HTTP parser for a second 30s wait.
+		conn.Close()
+		return
+	}
+
+	if head[0] == socks5.Version {
+		m.socks5Server.Serve(conn)
+		return
 	}
 	m.httpServer.Serve(conn)
 }

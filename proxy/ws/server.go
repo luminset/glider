@@ -83,12 +83,18 @@ func (s *WS) ListenAndServe() {
 			continue
 		}
 
-		go s.Serve(c)
+		proxy.KeepAlive(c)
+		go proxy.ServeSafe("ws", c, s.Serve)
 	}
 }
 
 // Serve serves a connection.
 func (s *WS) Serve(cc net.Conn) {
+	// Covers both the optional TLS handshake and the HTTP Upgrade exchange.
+	// Cleared before the relaying phase so idle WebSocket connections live on.
+	clearDeadline := proxy.HandshakeDeadline(cc, proxy.HandshakeTimeout)
+	defer clearDeadline()
+
 	if s.withTLS {
 		tlsConn := tls.Server(cc, s.tlsConfig)
 		if err := tlsConn.Handshake(); err != nil {
@@ -100,6 +106,7 @@ func (s *WS) Serve(cc net.Conn) {
 	}
 
 	c, err := s.NewServerConn(cc)
+	clearDeadline()
 	if err != nil {
 		c.Close()
 		log.F("[ws] handshake error: %s", err)
@@ -115,17 +122,17 @@ func (s *WS) Serve(cc net.Conn) {
 
 	rc, dialer, err := s.proxy.Dial("tcp", "")
 	if err != nil {
-		log.F("[ws] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), s.addr, dialer.Addr(), err)
+		log.F("[ws] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), s.addr, proxy.Describe(dialer), err)
 		s.proxy.Record(dialer, false)
 		return
 	}
 
 	defer rc.Close()
 
-	log.F("[ws] %s <-> %s", c.RemoteAddr(), dialer.Addr())
+	log.F("[ws] %s <-> %s", c.RemoteAddr(), proxy.Describe(dialer))
 
 	if err = proxy.Relay(c, rc); err != nil {
-		log.F("[ws] %s <-> %s, relay error: %v", c.RemoteAddr(), dialer.Addr(), err)
+		log.F("[ws] %s <-> %s, relay error: %v", c.RemoteAddr(), proxy.Describe(dialer), err)
 		// record remote conn failure only
 		if !strings.Contains(err.Error(), s.addr) {
 			s.proxy.Record(dialer, false)

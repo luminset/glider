@@ -6,6 +6,7 @@ import (
 
 	"github.com/nadoo/glider/pkg/pool"
 	"github.com/nadoo/glider/pkg/socks"
+	"github.com/nadoo/glider/proxy"
 )
 
 // PktConn .
@@ -26,7 +27,9 @@ func NewPktConn(c net.PacketConn, writeAddr net.Addr, targetAddr socks.Addr, ctr
 	}
 
 	if ctrlConn != nil {
-		go func() {
+		// The control connection is only watched for the UDP ASSOCIATE teardown.
+		// A panic here must not take the whole listener down with it.
+		go proxy.Guard("socks5u-ctrl", func() {
 			buf := pool.GetBuffer(1)
 			defer pool.PutBuffer(buf)
 			for {
@@ -37,7 +40,7 @@ func NewPktConn(c net.PacketConn, writeAddr net.Addr, targetAddr socks.Addr, ctr
 				// log.F("[socks5] dialudp udp associate end")
 				return
 			}
-		}()
+		})
 	}
 
 	return pc

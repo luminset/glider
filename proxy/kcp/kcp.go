@@ -179,7 +179,11 @@ func (s *KCP) ListenAndServe() {
 
 		s.setParams(c)
 
-		go s.Serve(c)
+		// KCP is a UDP-based tunnel with no protocol header to wait for after
+		// AcceptKCP, so no handshake deadline is applied here. KeepAlive is a
+		// no-op on this non-TCP connection.
+		proxy.KeepAlive(c)
+		go proxy.ServeSafe("kcp", c, s.Serve)
 	}
 }
 
@@ -194,17 +198,17 @@ func (s *KCP) Serve(c net.Conn) {
 
 	rc, dialer, err := s.proxy.Dial("tcp", "")
 	if err != nil {
-		log.F("[kcp] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), s.addr, dialer.Addr(), err)
+		log.F("[kcp] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), s.addr, proxy.Describe(dialer), err)
 		s.proxy.Record(dialer, false)
 		return
 	}
 
 	defer rc.Close()
 
-	log.F("[kcp] %s <-> %s", c.RemoteAddr(), dialer.Addr())
+	log.F("[kcp] %s <-> %s", c.RemoteAddr(), proxy.Describe(dialer))
 
 	if err = proxy.Relay(c, rc); err != nil {
-		log.F("[kcp] %s <-> %s, relay error: %v", c.RemoteAddr(), dialer.Addr(), err)
+		log.F("[kcp] %s <-> %s, relay error: %v", c.RemoteAddr(), proxy.Describe(dialer), err)
 		// record remote conn failure only
 		if !strings.Contains(err.Error(), s.addr) {
 			s.proxy.Record(dialer, false)

@@ -42,8 +42,8 @@ func NewServer(addr string, p proxy.Proxy, config *Config) (*Server, error) {
 func (s *Server) Start() {
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go s.ListenAndServeTCP(&wg)
-	go s.ListenAndServeUDP(&wg)
+	go proxy.Guard("dns-tcp-listen", func() { s.ListenAndServeTCP(&wg) })
+	go proxy.Guard("dns-u-listen", func() { s.ListenAndServeUDP(&wg) })
 	wg.Wait()
 }
 
@@ -67,7 +67,7 @@ func (s *Server) ListenAndServeUDP(wg *sync.WaitGroup) {
 			pool.PutBuffer(reqBytes)
 			continue
 		}
-		go s.ServePacket(pc, caddr, reqBytes[:n])
+		go proxy.Guard("dnsp", func() { s.ServePacket(pc, caddr, reqBytes[:n]) })
 	}
 }
 
@@ -109,7 +109,8 @@ func (s *Server) ListenAndServeTCP(wg *sync.WaitGroup) {
 			log.F("[dns-tcp] error: failed to accept: %v", err)
 			continue
 		}
-		go s.ServeTCP(c)
+		proxy.KeepAlive(c)
+		go proxy.ServeSafe("dns-tcp", c, s.ServeTCP)
 	}
 }
 

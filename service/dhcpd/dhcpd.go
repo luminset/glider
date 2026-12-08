@@ -17,6 +17,7 @@ import (
 	"github.com/insomniacslk/dhcp/dhcpv4/server4"
 
 	"github.com/nadoo/glider/pkg/log"
+	"github.com/nadoo/glider/proxy"
 	"github.com/nadoo/glider/service"
 )
 
@@ -111,12 +112,12 @@ func New(failover bool, args ...string) (*dhcpd, error) {
 func (d *dhcpd) Run() {
 	if d.failover {
 		d.setFailover(discovery(d.iface))
-		go func() {
+		go proxy.Guard("dhcpd-failover", func() {
 			for {
 				d.setFailover(discovery(d.iface))
 				time.Sleep(time.Second * 60)
 			}
-		}()
+		})
 	}
 	d.server.Serve()
 }

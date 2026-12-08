@@ -94,7 +94,7 @@ func (s *TProxy) ListenAndServeUDP() {
 		if !ok || v == nil {
 			sess = newSession(sessKey, srcAddr, dstAddr)
 			nm.Store(sessKey, sess)
-			go s.serveSession(sess)
+			go proxy.Guard("tproxyu", func() { s.serveSession(sess) })
 		} else {
 			sess = v.(*session)
 		}
@@ -113,7 +113,7 @@ func (s *TProxy) serveSession(session *session) {
 	}
 	defer dstPC.Close()
 
-	go func() {
+	go proxy.Guard("tproxyu-copy", func() {
 		timeout, step := 2*time.Minute, 5*time.Second
 		buf := pool.GetBuffer(proxy.UDPBufSize)
 		defer pool.PutBuffer(buf)
@@ -152,9 +152,9 @@ func (s *TProxy) serveSession(session *session) {
 
 		nm.Delete(session.key)
 		close(session.finCh)
-	}()
+	})
 
-	log.F("[tproxyu] %s <-> %s via %s", session.src, session.dst, dialer.Addr())
+	log.F("[tproxyu] %s <-> %s via %s", session.src, session.dst, proxy.Describe(dialer))
 
 	for {
 		select {

@@ -69,7 +69,8 @@ func (s *RedirProxy) ListenAndServe() {
 			continue
 		}
 
-		go s.Serve(c)
+		proxy.KeepAlive(c)
+		go proxy.ServeSafe("redir", c, s.Serve)
 	}
 }
 
@@ -99,15 +100,15 @@ func (s *RedirProxy) Serve(cc net.Conn) {
 
 	rc, dialer, err := s.proxy.Dial("tcp", tgt)
 	if err != nil {
-		log.F("[redir] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), tgt, dialer.Addr(), err)
+		log.F("[redir] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), tgt, proxy.Describe(dialer), err)
 		return
 	}
 	defer rc.Close()
 
-	log.F("[redir] %s <-> %s via %s", c.RemoteAddr(), tgt, dialer.Addr())
+	log.F("[redir] %s <-> %s via %s", c.RemoteAddr(), tgt, proxy.Describe(dialer))
 
 	if err = proxy.Relay(c, rc); err != nil {
-		log.F("[redir] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), tgt, dialer.Addr(), err)
+		log.F("[redir] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), tgt, proxy.Describe(dialer), err)
 		// record remote conn failure only
 		if !strings.Contains(err.Error(), s.addr) {
 			s.proxy.Record(dialer, false)

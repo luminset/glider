@@ -150,13 +150,26 @@ func (s *TLS) ListenAndServe() {
 			continue
 		}
 
-		go s.Serve(c)
+		proxy.KeepAlive(c)
+		go proxy.ServeSafe("tls", c, s.Serve)
 	}
 }
 
 // Serve serves a connection.
 func (s *TLS) Serve(cc net.Conn) {
 	c := stdtls.Server(cc, s.config)
+
+	// Drive the TLS handshake here so the deadline covers only the handshake,
+	// not the whole relayed session. Inner servers may expect to handshake
+	// themselves; a completed Handshake() is a no-op for them.
+	clearDeadline := proxy.HandshakeDeadline(cc, proxy.HandshakeTimeout)
+	if err := c.Handshake(); err != nil {
+		clearDeadline()
+		_ = c.Close()
+		log.F("[tls] error in tls handshake: %s", err)
+		return
+	}
+	clearDeadline()
 
 	if s.server != nil {
 		s.server.Serve(c)
@@ -167,16 +180,16 @@ func (s *TLS) Serve(cc net.Conn) {
 
 	rc, dialer, err := s.proxy.Dial("tcp", "")
 	if err != nil {
-		log.F("[tls] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), s.addr, dialer.Addr(), err)
+		log.F("[tls] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), s.addr, proxy.Describe(dialer), err)
 		s.proxy.Record(dialer, false)
 		return
 	}
 	defer rc.Close()
 
-	log.F("[tls] %s <-> %s", c.RemoteAddr(), dialer.Addr())
+	log.F("[tls] %s <-> %s", c.RemoteAddr(), proxy.Describe(dialer))
 
 	if err = proxy.Relay(c, rc); err != nil {
-		log.F("[tls] %s <-> %s, relay error: %v", c.RemoteAddr(), dialer.Addr(), err)
+		log.F("[tls] %s <-> %s, relay error: %v", c.RemoteAddr(), proxy.Describe(dialer), err)
 		// record remote conn failure only
 		if !strings.Contains(err.Error(), s.addr) {
 			s.proxy.Record(dialer, false)

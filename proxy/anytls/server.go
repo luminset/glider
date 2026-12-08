@@ -60,11 +60,17 @@ func (s *AnyTLS) ListenAndServe() {
 			log.F("[anytls] failed to accept: %v", err)
 			continue
 		}
-		go s.Serve(c)
+		proxy.KeepAlive(c)
+		go proxy.ServeSafe("anytls", c, s.Serve)
 	}
 }
 
 func (s *AnyTLS) Serve(c net.Conn) {
+	// Covers the optional TLS handshake and the auth frame. Fallback and relay
+	// must clear it first, otherwise long-lived traffic would be cut off.
+	clearDeadline := proxy.HandshakeDeadline(c, proxy.HandshakeTimeout)
+	defer clearDeadline()
+
 	if s.withTLS {
 		tlsConn := tls.Server(c, s.tlsConfig)
 		if err := tlsConn.Handshake(); err != nil {
@@ -77,6 +83,7 @@ func (s *AnyTLS) Serve(c net.Conn) {
 	headBuf := bytes.NewBuffer(nil)
 	if err := readAuth(io.TeeReader(c, headBuf), s.password); err != nil {
 		if s.fallback != "" {
+			clearDeadline()
 			s.serveFallback(c, s.fallback, headBuf)
 			return
 		}
@@ -84,6 +91,7 @@ func (s *AnyTLS) Serve(c net.Conn) {
 		log.F("[anytls] auth error from %s: %s", c.RemoteAddr(), err)
 		return
 	}
+	clearDeadline()
 
 	ss := newSession(c)
 	ss.start()
@@ -93,7 +101,7 @@ func (s *AnyTLS) Serve(c net.Conn) {
 			_ = ss.Close()
 			return
 		}
-		go s.serveStream(ss, st)
+		go proxy.Guard("anytls-stream", func() { s.serveStream(ss, st) })
 	}
 }
 
@@ -103,7 +111,7 @@ func (s *AnyTLS) serveFallback(c net.Conn, target string, headBuf *bytes.Buffer)
 	dialer := s.proxy.NextDialer(target)
 	rc, err := dialer.Dial("tcp", target)
 	if err != nil {
-		log.F("[anytls-fallback] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), target, dialer.Addr(), err)
+		log.F("[anytls-fallback] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), target, proxy.Describe(dialer), err)
 		return
 	}
 	defer rc.Close()
@@ -113,16 +121,19 @@ func (s *AnyTLS) serveFallback(c net.Conn, target string, headBuf *bytes.Buffer)
 		return
 	}
 
-	log.F("[anytls-fallback] %s <-> %s via %s", c.RemoteAddr(), target, dialer.Addr())
+	log.F("[anytls-fallback] %s <-> %s via %s", c.RemoteAddr(), target, proxy.Describe(dialer))
 	if err := proxy.Relay(c, rc); err != nil {
-		log.F("[anytls-fallback] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), target, dialer.Addr(), err)
+		log.F("[anytls-fallback] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), target, proxy.Describe(dialer), err)
 	}
 }
 
 func (s *AnyTLS) serveStream(ss *session, st *stream) {
 	defer st.Close()
 
+	// One stream can be opened without ever sending its target address.
+	clearDeadline := proxy.HandshakeDeadline(st, proxy.HandshakeTimeout)
 	target, err := socks.ReadAddr(st)
+	clearDeadline()
 	if err != nil {
 		_ = ss.writeFrame(frame{command: cmdSYNACK, streamID: st.id, data: []byte(err.Error())})
 		log.F("[anytls] read target error: %v", err)
@@ -137,15 +148,15 @@ func (s *AnyTLS) serveStream(ss *session, st *stream) {
 	rc, dialer, err := s.proxy.Dial("tcp", target.String())
 	if err != nil {
 		_ = ss.writeFrame(frame{command: cmdSYNACK, streamID: st.id, data: []byte(err.Error())})
-		log.F("[anytls] %s <-> %s via %s, error in dial: %v", st.RemoteAddr(), target, dialer.Addr(), err)
+		log.F("[anytls] %s <-> %s via %s, error in dial: %v", st.RemoteAddr(), target, proxy.Describe(dialer), err)
 		return
 	}
 	defer rc.Close()
 
 	_ = ss.writeFrame(frame{command: cmdSYNACK, streamID: st.id})
-	log.F("[anytls] %s <-> %s via %s", st.RemoteAddr(), target, dialer.Addr())
+	log.F("[anytls] %s <-> %s via %s", st.RemoteAddr(), target, proxy.Describe(dialer))
 	if err = proxy.Relay(st, rc); err != nil {
-		log.F("[anytls] %s <-> %s via %s, relay error: %v", st.RemoteAddr(), target, dialer.Addr(), err)
+		log.F("[anytls] %s <-> %s via %s, relay error: %v", st.RemoteAddr(), target, proxy.Describe(dialer), err)
 		if !strings.Contains(err.Error(), s.addr) {
 			s.proxy.Record(dialer, false)
 		}
@@ -163,18 +174,20 @@ func (s *AnyTLS) serveUoT(ss *session, st *stream) {
 	dstPC, dialer, err := s.proxy.DialUDP("udp", target.String())
 	if err != nil {
 		_ = ss.writeFrame(frame{command: cmdSYNACK, streamID: st.id, data: []byte(err.Error())})
-		log.F("[anytls] %s <-UoT-> %s via %s, error in dial: %v", st.RemoteAddr(), target, dialer.Addr(), err)
+		log.F("[anytls] %s <-UoT-> %s via %s, error in dial: %v", st.RemoteAddr(), target, proxy.Describe(dialer), err)
 		return
 	}
 	defer dstPC.Close()
 
 	_ = ss.writeFrame(frame{command: cmdSYNACK, streamID: st.id})
 	pc := newUOTPacketConn(st, target)
-	log.F("[anytls] %s <-UoT-> %s via %s", st.RemoteAddr(), target, dialer.Addr())
+	log.F("[anytls] %s <-UoT-> %s via %s", st.RemoteAddr(), target, proxy.Describe(dialer))
 
-	go proxy.CopyUDP(dstPC, nil, pc, 2*time.Minute, 5*time.Second)
+	go proxy.Guard("anytls-uot-return", func() {
+		proxy.CopyUDP(dstPC, nil, pc, 2*time.Minute, 5*time.Second)
+	})
 	if err := proxy.CopyUDP(pc, nil, dstPC, 2*time.Minute, 5*time.Second); err != nil {
-		log.F("[anytls] %s <-UoT-> %s via %s, relay error: %v", st.RemoteAddr(), target, dialer.Addr(), err)
+		log.F("[anytls] %s <-UoT-> %s via %s, relay error: %v", st.RemoteAddr(), target, proxy.Describe(dialer), err)
 		if d, ok := dialer.(proxy.Dialer); ok && !strings.Contains(err.Error(), s.addr) {
 			s.proxy.Record(d, false)
 		}

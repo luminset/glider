@@ -104,7 +104,9 @@ func (s *SSH) Addr() string {
 
 // Dial connects to the address addr on the network net via the proxy.
 func (s *SSH) Dial(network, addr string) (net.Conn, error) {
-	s.once.Do(func() { go s.keepConn(s.initConn() == nil) })
+	s.once.Do(func() {
+		go proxy.Guard("ssh-keepalive", func() { s.keepConn(s.initConn() == nil) })
+	})
 
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()

@@ -27,7 +27,7 @@ func NewSocks5Server(s string, p proxy.Proxy) (proxy.Server, error) {
 
 // ListenAndServe serves socks5 requests.
 func (s *Socks5) ListenAndServe() {
-	go s.ListenAndServeUDP()
+	go proxy.Guard("socks5u-listen", func() { s.ListenAndServeUDP() })
 	s.ListenAndServeTCP()
 }
 
@@ -48,7 +48,8 @@ func (s *Socks5) ListenAndServeTCP() {
 			continue
 		}
 
-		go s.Serve(c)
+		proxy.KeepAlive(c)
+		go proxy.ServeSafe("socks5", c, s.Serve)
 	}
 }
 
@@ -56,11 +57,12 @@ func (s *Socks5) ListenAndServeTCP() {
 func (s *Socks5) Serve(c net.Conn) {
 	defer c.Close()
 
-	if c, ok := c.(*net.TCPConn); ok {
-		c.SetKeepAlive(true)
-	}
-
+	// Bound the SOCKS greeting/auth/request exchange. Cleared right after the
+	// handshake: a UDP-associate control connection deliberately blocks in Read
+	// below, and a relayed TCP stream may legitimately stay idle for a long time.
+	clearDeadline := proxy.HandshakeDeadline(c, proxy.HandshakeTimeout)
 	tgt, err := s.handshake(c)
+	clearDeadline()
 	if err != nil {
 		// UDP: keep the connection until disconnect then free the UDP socket
 		if err == socks.Errors[9] {
@@ -83,15 +85,15 @@ func (s *Socks5) Serve(c net.Conn) {
 
 	rc, dialer, err := s.proxy.Dial("tcp", tgt.String())
 	if err != nil {
-		log.F("[socks5] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), tgt, dialer.Addr(), err)
+		log.F("[socks5] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), tgt, proxy.Describe(dialer), err)
 		return
 	}
 	defer rc.Close()
 
-	log.F("[socks5] %s <-> %s via %s", c.RemoteAddr(), tgt, dialer.Addr())
+	log.F("[socks5] %s <-> %s via %s", c.RemoteAddr(), tgt, proxy.Describe(dialer))
 
 	if err = proxy.Relay(c, rc); err != nil {
-		log.F("[socks5] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), tgt, dialer.Addr(), err)
+		log.F("[socks5] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), tgt, proxy.Describe(dialer), err)
 		// record remote conn failure only
 		if !strings.Contains(err.Error(), s.addr) {
 			s.proxy.Record(dialer, false)
@@ -132,7 +134,7 @@ func (s *Socks5) ServePacket(pc net.PacketConn) {
 		if !ok || v == nil {
 			session = newSession(sessionKey, srcAddr, dstAddr, c)
 			nm.Store(sessionKey, session)
-			go s.serveSession(session)
+			go proxy.Guard("socks5u", func() { s.serveSession(session) })
 		} else {
 			session = v.(*Session)
 		}
@@ -150,13 +152,13 @@ func (s *Socks5) serveSession(session *Session) {
 	}
 	defer dstPC.Close()
 
-	go func() {
+	go proxy.Guard("socks5u-copy", func() {
 		proxy.CopyUDP(session.srcPC, nil, dstPC, 2*time.Minute, 5*time.Second)
 		nm.Delete(session.key)
 		close(session.finCh)
-	}()
+	})
 
-	log.F("[socks5u] %s <-> %s via %s", session.src, session.srcPC.target, dialer.Addr())
+	log.F("[socks5u] %s <-> %s via %s", session.src, session.srcPC.target, proxy.Describe(dialer))
 
 	for {
 		select {

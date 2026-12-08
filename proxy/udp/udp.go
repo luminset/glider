@@ -80,7 +80,7 @@ func (s *UDP) ListenAndServe() {
 		if !ok || v == nil {
 			sess = newSession(sessKey, srcAddr, c)
 			nm.Store(sessKey, sess)
-			go s.serveSession(sess)
+			go proxy.Guard("udpu", func() { s.serveSession(sess) })
 		} else {
 			sess = v.(*session)
 		}
@@ -100,13 +100,13 @@ func (s *UDP) serveSession(session *session) {
 	}
 	defer dstPC.Close()
 
-	go func() {
+	go proxy.Guard("udpu", func() {
 		proxy.CopyUDP(session, session.src, dstPC, 2*time.Minute, 5*time.Second)
 		nm.Delete(session.key)
 		close(session.finCh)
-	}()
+	})
 
-	log.F("[udp] %s <-> %s", session.src, dialer.Addr())
+	log.F("[udp] %s <-> %s", session.src, proxy.Describe(dialer))
 
 	for {
 		select {

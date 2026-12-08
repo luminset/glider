@@ -63,7 +63,7 @@ func (s *SmuxServer) ListenAndServe() {
 			continue
 		}
 
-		go s.Serve(c)
+		go proxy.ServeSafe("smux", c, s.Serve)
 	}
 }
 
@@ -72,7 +72,11 @@ func (s *SmuxServer) Serve(c net.Conn) {
 	// we know the internal server will close the connection after serve
 	// defer c.Close()
 
+	// smux.Server exchanges its version header before returning. Bound the
+	// wait so a silent client cannot pin this connection forever.
+	clearDeadline := proxy.HandshakeDeadline(c, proxy.HandshakeTimeout)
 	session, err := smux.Server(c, nil)
+	clearDeadline()
 	if err != nil {
 		log.F("[smux] failed to create session: %v", err)
 		return
@@ -85,7 +89,7 @@ func (s *SmuxServer) Serve(c net.Conn) {
 			session.Close()
 			break
 		}
-		go s.ServeStream(stream)
+		go proxy.Guard("smux-stream", func() { s.ServeStream(stream) })
 	}
 }
 
@@ -100,16 +104,16 @@ func (s *SmuxServer) ServeStream(c *smux.Stream) {
 
 	rc, dialer, err := s.proxy.Dial("tcp", "")
 	if err != nil {
-		log.F("[smux] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), s.addr, dialer.Addr(), err)
+		log.F("[smux] %s <-> %s via %s, error in dial: %v", c.RemoteAddr(), s.addr, proxy.Describe(dialer), err)
 		s.proxy.Record(dialer, false)
 		return
 	}
 	defer rc.Close()
 
-	log.F("[smux] %s <-> %s", c.RemoteAddr(), dialer.Addr())
+	log.F("[smux] %s <-> %s", c.RemoteAddr(), proxy.Describe(dialer))
 
 	if err = proxy.Relay(c, rc); err != nil {
-		log.F("[smux] %s <-> %s, relay error: %v", c.RemoteAddr(), dialer.Addr(), err)
+		log.F("[smux] %s <-> %s, relay error: %v", c.RemoteAddr(), proxy.Describe(dialer), err)
 		// record remote conn failure only
 		if !strings.Contains(err.Error(), s.addr) {
 			s.proxy.Record(dialer, false)
