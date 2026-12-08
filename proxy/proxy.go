@@ -2,7 +2,11 @@ package proxy
 
 import (
 	"net"
+	"runtime/debug"
 	"strings"
+	"time"
+
+	"github.com/nadoo/glider/pkg/log"
 )
 
 // Proxy is a dialer manager.
@@ -18,6 +22,124 @@ type Proxy interface {
 
 	// Record records result while using the dialer from proxy.
 	Record(dialer Dialer, success bool)
+}
+
+// GroupNamer is implemented by dialers that know which forwarder group (rule)
+// they belong to. rule.Forwarder provides it; plain dialers do not.
+type GroupNamer interface {
+	GroupName() string
+}
+
+// Describe renders a dialer for logging: "addr", or "addr (group)" when the
+// dialer can say which forwarder group served it.
+//
+// Addr() alone is not enough to read a log back: "via DIRECT" is the same string
+// whether the main group, a matched rule or the implicit direct fallback picked
+// it, and a chained forwarder's comma-joined address list carries no label at
+// all. Use it only for human-readable output - comparisons against "DIRECT" or
+// "REJECT" must keep using Addr().
+//
+// The parameter is the Addr() method alone on purpose: TCP and UDP call sites
+// hold a proxy.Dialer, a TCPDialer or a UDPDialer interchangeably, and all three
+// can answer Addr().
+func Describe(d interface{ Addr() string }) string {
+	if d == nil {
+		return "<nil>"
+	}
+
+	addr := d.Addr()
+	if n, ok := d.(GroupNamer); ok {
+		if group := n.GroupName(); group != "" {
+			return addr + " (" + group + ")"
+		}
+	}
+	return addr
+}
+
+// DialerAddr returns d.Addr() and tolerates a nil dialer.
+//
+// Use this, not Describe, when the value feeds a decision such as
+// `addr == "DIRECT"` or `addr == "REJECT"`: Describe appends the rule group
+// name, which is useful in logs but changes the comparison.
+func DialerAddr(d interface{ Addr() string }) string {
+	if d == nil {
+		return ""
+	}
+	return d.Addr()
+}
+
+const (
+	// HandshakeTimeout is the default read deadline for a listener's protocol
+	// handshake phase. A client that connects and then stays silent must not pin
+	// a goroutine and a file descriptor forever. It is cleared as soon as the
+	// handshake completes, so relayed traffic is never subject to it.
+	HandshakeTimeout = 30 * time.Second
+
+	// KeepAlivePeriod is the idle time before the first TCP keep-alive probe, so
+	// a peer that vanished without closing the socket is noticed instead of
+	// leaving the relay blocked on a dead connection.
+	KeepAlivePeriod = 30 * time.Second
+)
+
+// KeepAlive enables TCP keep-alive with a bounded probe period. It is a no-op
+// for non-TCP connections (unix sockets, vsock, KCP, TLS wrappers), so callers
+// can use it on every accepted connection without type switches.
+func KeepAlive(c net.Conn) {
+	tc, ok := c.(*net.TCPConn)
+	if !ok {
+		return
+	}
+	tc.SetKeepAlive(true)
+	if err := tc.SetKeepAlivePeriod(KeepAlivePeriod); err != nil {
+		log.F("[proxy] set keepalive period error: %v", err)
+	}
+}
+
+// HandshakeDeadline arms a read deadline for the handshake phase and returns
+// the function that clears it. Callers must call it on every exit path (usually
+// via defer) and in particular before entering the relay loop. A non-positive
+// timeout is a no-op, so a config value can be passed without extra guards.
+func HandshakeDeadline(c net.Conn, timeout time.Duration) func() {
+	if timeout <= 0 {
+		return func() {}
+	}
+	if err := c.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		log.F("[proxy] set handshake deadline error: %v", err)
+		return func() {}
+	}
+	return func() {
+		if err := c.SetReadDeadline(time.Time{}); err != nil {
+			log.F("[proxy] clear handshake deadline error: %v", err)
+		}
+	}
+}
+
+// ServeSafe runs fn for one accepted connection and contains any panic.
+//
+// Without this, a panic on a single malformed connection unwinds its goroutine
+// to the top and crashes the process, taking every other client with it. The
+// connection is closed on panic even when fn installed its own defer, because
+// the panic may have happened before that point.
+func ServeSafe(name string, c net.Conn, fn func(net.Conn)) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[%s] panic while serving %s: %v\n%s", name, c.RemoteAddr(), r, debug.Stack())
+			c.Close()
+		}
+	}()
+	fn(c)
+}
+
+// Guard contains a panic in a per-session/per-stream goroutine that does not
+// own a single net.Conn. Unlike ServeSafe it cannot close a connection on
+// behalf of the caller, so fn is responsible for its own cleanup.
+func Guard(name string, fn func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[%s] panic: %v\n%s", name, r, debug.Stack())
+		}
+	}()
+	fn()
 }
 
 // Hostname returns the host part of a "host:port" address, without the
