@@ -205,10 +205,14 @@ func loadRules(conf *Config) {
 		// The error must never be dropped: a mistyped or Windows-absolute
 		// rules-dir used to resolve to a nonexistent folder, load zero rules and
 		// leave every request on the default forwarder with no hint why.
+		//
+		// It is fatal rather than noisy-but-tolerated: continuing with no rule
+		// loaded silently sends traffic that was meant to be routed through a
+		// rule to the default forwarder (which may well be DIRECT), and a single
+		// log line is far too easy to miss on a proxy that looks healthy.
 		ruleFolderFiles, err := rule.ListDir(conf.RulesDir, ".rule")
 		if err != nil {
-			log.Printf("[rule] ERROR: can not read rules-dir %q: %v", conf.RulesDir, err)
-			return
+			log.Fatalf("[rule] can not read rules-dir %q: %v", conf.RulesDir, err)
 		}
 		if len(ruleFolderFiles) == 0 {
 			log.Printf("[rule] WARNING: rules-dir %q contains no *.rule file, no rule is loaded", conf.RulesDir)
