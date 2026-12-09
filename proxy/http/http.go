@@ -91,13 +91,20 @@ func cleanHeaders(header textproto.MIMEHeader) {
 	// Content-Length is removed whenever a transfer coding is present: RFC 7230
 	// 3.3.3 gives Transfer-Encoding precedence, and forwarding both leaves the
 	// two framings free to disagree, which is the classic request smuggling setup.
-	if te := header.Get("Transfer-Encoding"); te != "" {
-		if !strings.EqualFold(strings.TrimSpace(te), "chunked") {
+	//
+	// The presence test must look at the field itself, not at Get(): textproto
+	// keeps an empty value as "" and Get returns the first one, so
+	// "Transfer-Encoding:\r\nTransfer-Encoding: chunked" reads as absent through
+	// Get and both framings would reach the upstream.
+	if te, ok := header["Transfer-Encoding"]; ok {
+		header.Del("Content-Length")
+
+		joined := strings.TrimSpace(strings.Join(te, ", "))
+		if !strings.EqualFold(joined, "chunked") {
 			// glider can neither decode nor re-encode a transfer coding, so the
 			// value is passed through untouched and the upstream decides.
-			log.F("[http] relaying non-chunked Transfer-Encoding %q as-is", te)
+			log.F("[http] relaying non-chunked Transfer-Encoding %q as-is", joined)
 		}
-		header.Del("Content-Length")
 	}
 }
 
