@@ -533,6 +533,14 @@ func (p *FwdrGroup) Check() {
 	}
 
 	for i := range p.fwdrs {
+		// Tell the forwarder which verdicts a probe will ever revisit. Without
+		// this it would treat "three dials failed" as if it were a probe result
+		// and park a family in "unavailable" forever.
+		p.fwdrs[i].SetFamilyProbed(familyV4, false, checker4 != nil)
+		p.fwdrs[i].SetFamilyProbed(familyV6, false, checker6 != nil)
+		p.fwdrs[i].SetFamilyProbed(familyV4, true, checker4UDP != nil)
+		p.fwdrs[i].SetFamilyProbed(familyV6, true, checker6UDP != nil)
+
 		if checker4 != nil {
 			go proxy.Guard("group-check4", func() { p.checkFamily(p.fwdrs[i], checker4, familyV4, false) })
 		}

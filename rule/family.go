@@ -64,7 +64,18 @@ type familyState struct {
 	udpStatus   atomic.Uint32
 	udpLatency  atomic.Int64
 	udpFailures atomic.Uint32
+
+	// probed is a bitmask (familyProbeTCP / familyProbeUDP) of the probe kinds
+	// actually configured for this family. It is what separates "unavailable
+	// because a probe says so" from "unavailable because a few dials failed":
+	// only the former has a writer that can lift the verdict again.
+	probed atomic.Uint32
 }
+
+const (
+	familyProbeTCP uint32 = 1 << 0
+	familyProbeUDP uint32 = 1 << 1
+)
 
 // targetFamily returns the address family of a canonical host:port target.
 // Domains are reported as familyAny because their family is decided by the

@@ -167,9 +167,11 @@ func (f *Forwarder) DialUDP(network, addr string) (pc net.PacketConn, err error)
 	pc, err = f.Dialer.DialUDP(network, addr)
 	if err != nil {
 		if errors.Is(err, proxy.ErrNotSupported) {
-			if f.familyMode.Load() {
-				f.SetFamilyStatusUDP(fam, familyStatusBad)
-			}
+			// The dialer itself says it cannot carry UDP. That is a capability
+			// verdict rather than a transient failure, so it is recorded even
+			// with familyroute off - and deliberately not cleared by later
+			// successes, because the missing capability will not come back.
+			f.SetFamilyStatusUDP(fam, familyStatusBad)
 		} else {
 			// Never IncFailures() here. A UDP dial failure says nothing about the
 			// TCP path, and the global counter is what disables a forwarder for
@@ -216,6 +218,43 @@ func (f *Forwarder) AddFamilyHandler(h func(*Forwarder, family)) {
 // SetFamilyMode reports whether per-family state is used for failures.
 func (f *Forwarder) SetFamilyMode(mode bool) {
 	f.familyMode.Store(mode)
+}
+
+// SetFamilyProbed records whether a probe of the given kind is configured for
+// the family. Dialogue failures may only push a family to "unavailable" when a
+// probe exists, because the probe loop is the only writer that can lift the
+// verdict again (see checkFamily).
+func (f *Forwarder) SetFamilyProbed(fam family, udp, probed bool) {
+	idx := familyIndex(fam)
+	if idx < 0 {
+		return
+	}
+
+	bit := familyProbeTCP
+	if udp {
+		bit = familyProbeUDP
+	}
+
+	if probed {
+		f.families[idx].probed.Or(bit)
+		return
+	}
+	f.families[idx].probed.And(^bit)
+}
+
+// FamilyProbed reports whether a probe of the given kind is configured for the
+// family.
+func (f *Forwarder) FamilyProbed(fam family, udp bool) bool {
+	idx := familyIndex(fam)
+	if idx < 0 {
+		return false
+	}
+
+	bit := familyProbeTCP
+	if udp {
+		bit = familyProbeUDP
+	}
+	return f.families[idx].probed.Load()&bit != 0
 }
 
 // FamilyMode returns whether per-family state is used for failures.
@@ -275,7 +314,11 @@ func (f *Forwarder) SetFamilyStatus(fam family, status uint32) {
 		f.Enable()
 	} else if status == familyStatusBad &&
 		f.FamilyStatus(familyV4) == familyStatusBad &&
-		f.FamilyStatus(familyV6) == familyStatusBad {
+		f.FamilyStatus(familyV6) == familyStatusBad &&
+		f.FamilyProbed(familyV4, false) && f.FamilyProbed(familyV6, false) {
+		// Disabling the forwarder takes its TCP traffic down as well, so it needs
+		// two verdicts that can actually be trusted: a family that was never
+		// probed must not contribute one of them.
 		f.Disable()
 	}
 
@@ -321,6 +364,14 @@ func (f *Forwarder) IncFailuresFor(fam family) {
 	}
 
 	if failures == f.MaxFailures() {
+		if !f.FamilyProbed(fam, false) {
+			// No probe for this family: nothing would ever lift the verdict, so
+			// a transient streak of dial failures must not create one. The count
+			// is still kept and logged, which is what the operator can act on.
+			log.F("[forwarder] %s(%d) reaches %s maxfailures: %d (no %s probe configured, capability kept)",
+				f.addr, f.Priority(), fam, f.MaxFailures(), fam)
+			return
+		}
 		log.F("[forwarder] %s(%d) reaches %s maxfailures: %d",
 			f.addr, f.Priority(), fam, f.MaxFailures())
 		f.SetFamilyStatus(fam, familyStatusBad)
@@ -407,7 +458,10 @@ func (f *Forwarder) LatencyForUDP(fam family) int64 {
 //
 // It is deliberately independent of familyMode: even a group with no family
 // check configured must not let UDP failures reach the global counter that
-// disables a forwarder for TCP.
+// disables a forwarder for TCP. It also never marks a family unavailable on its
+// own: with no UDP probe for that family nothing could ever clear the verdict,
+// so a transient streak would silently remove the forwarder from the UDP lists
+// until the process restarts.
 func (f *Forwarder) IncFailuresForUDP(fam family) {
 	idx := familyIndex(fam)
 	if idx < 0 {
@@ -422,6 +476,11 @@ func (f *Forwarder) IncFailuresForUDP(fam family) {
 	}
 
 	if failures == f.MaxFailures() {
+		if !f.FamilyProbed(fam, true) {
+			log.F("[forwarder] %s(%d) reaches %s UDP maxfailures: %d (no %s UDP probe configured, capability kept)",
+				f.addr, f.Priority(), fam, f.MaxFailures(), fam)
+			return
+		}
 		log.F("[forwarder] %s(%d) reaches %s UDP maxfailures: %d",
 			f.addr, f.Priority(), fam, f.MaxFailures())
 		f.SetFamilyStatusUDP(fam, familyStatusBad)
