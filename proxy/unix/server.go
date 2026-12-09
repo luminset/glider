@@ -38,7 +38,7 @@ func NewUnixServer(s string, p proxy.Proxy) (proxy.Server, error) {
 
 // ListenAndServe serves requests.
 func (s *Unix) ListenAndServe() {
-	go proxy.Guard("unixu-listen", func() { s.ListenAndServeUDP() })
+	go proxy.ServeLoop("unixu-listen", func() { s.ListenAndServeUDP() })
 	s.ListenAndServeTCP()
 }
 
@@ -149,9 +149,13 @@ func (s *Unix) serveSession(session *Session) {
 	defer dstPC.Close()
 
 	go proxy.Guard("unixu-copy", func() {
+		// Deferred: a panic in the relay is caught by Guard, which cannot release
+		// the session for us, and a stale entry keeps finCh open forever.
+		defer func() {
+			nm.Delete(session.key)
+			close(session.finCh)
+		}()
 		proxy.CopyUDP(session.srcPC, session.src, dstPC, 2*time.Minute, 5*time.Second)
-		nm.Delete(session.key)
-		close(session.finCh)
 	})
 
 	log.F("[unix] %s <-> %s", session.src, proxy.Describe(dialer))

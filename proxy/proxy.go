@@ -142,6 +142,24 @@ func Guard(name string, fn func()) {
 	fn()
 }
 
+// ServeLoop runs an accept loop (or a long-lived server loop) in its own
+// goroutine and keeps a panic in the loop itself fatal.
+//
+// Every per-connection panic is already contained by ServeSafe, so a panic that
+// escapes the loop is a programming error. Swallowing it leaves that listener
+// dead while the process keeps serving everything else and reporting healthy -
+// clients just time out with no trace. Crash-and-restart is the better failure
+// mode, so the stack is logged and the panic is re-raised.
+func ServeLoop(name string, fn func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[%s] panic in accept loop: %v\n%s", name, r, debug.Stack())
+			panic(r)
+		}
+	}()
+	fn()
+}
+
 // Hostname returns the host part of a "host:port" address, without the
 // brackets that wrap an IPv6 literal, so the result can be used as a TLS
 // server name or a Host header value. addr is returned unchanged when it

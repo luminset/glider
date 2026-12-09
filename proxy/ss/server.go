@@ -22,7 +22,7 @@ func NewSSServer(s string, p proxy.Proxy) (proxy.Server, error) {
 
 // ListenAndServe serves ss requests.
 func (s *SS) ListenAndServe() {
-	go proxy.Guard("ssu-listen", func() { s.ListenAndServeUDP() })
+	go proxy.ServeLoop("ssu-listen", func() { s.ListenAndServeUDP() })
 	s.ListenAndServeTCP()
 }
 
@@ -140,9 +140,13 @@ func (s *SS) serveSession(session *Session) {
 	defer dstPC.Close()
 
 	go proxy.Guard("ssu-copy", func() {
+		// Deferred: a panic in the relay is caught by Guard, which cannot release
+		// the session for us, and a stale entry keeps finCh open forever.
+		defer func() {
+			nm.Delete(session.key)
+			close(session.finCh)
+		}()
 		proxy.CopyUDP(session.srcPC, nil, dstPC, 2*time.Minute, 5*time.Second)
-		nm.Delete(session.key)
-		close(session.finCh)
 	})
 
 	log.F("[ssu] %s <-> %s via %s", session.src, session.dst, proxy.Describe(dialer))

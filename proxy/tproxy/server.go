@@ -114,6 +114,13 @@ func (s *TProxy) serveSession(session *session) {
 	defer dstPC.Close()
 
 	go proxy.Guard("tproxyu-copy", func() {
+		// Deferred: a panic anywhere in this loop is caught by Guard, which cannot
+		// release the session for us, and a stale entry keeps finCh open forever.
+		defer func() {
+			nm.Delete(session.key)
+			close(session.finCh)
+		}()
+
 		timeout, step := 2*time.Minute, 5*time.Second
 		buf := pool.GetBuffer(proxy.UDPBufSize)
 		defer pool.PutBuffer(buf)
@@ -149,9 +156,6 @@ func (s *TProxy) serveSession(session *session) {
 				break
 			}
 		}
-
-		nm.Delete(session.key)
-		close(session.finCh)
 	})
 
 	log.F("[tproxyu] %s <-> %s via %s", session.src, session.dst, proxy.Describe(dialer))

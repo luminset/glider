@@ -56,7 +56,7 @@ func NewMixedServer(s string, p proxy.Proxy) (proxy.Server, error) {
 
 // ListenAndServe listens on server's addr and serves connections.
 func (m *Mixed) ListenAndServe() {
-	go proxy.Guard("mixed-u-listen", func() { m.socks5Server.ListenAndServeUDP() })
+	go proxy.ServeLoop("mixed-u-listen", func() { m.socks5Server.ListenAndServeUDP() })
 
 	l, err := net.Listen("tcp", m.addr)
 	if err != nil {

@@ -86,7 +86,7 @@ func main() {
 			log.Fatal(err)
 		}
 		// Label must not include the listen URL: it can carry proxy credentials.
-		go proxy.Guard("listener", func() { local.ListenAndServe() })
+		go proxy.ServeLoop("listener", func() { local.ListenAndServe() })
 	}
 
 	// run services
@@ -95,7 +95,7 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		go proxy.Guard("service", func() { service.Run() })
+		go proxy.ServeLoop("service", func() { service.Run() })
 	}
 
 	sigCh := make(chan os.Signal, 1)

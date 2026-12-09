@@ -42,8 +42,8 @@ func NewServer(addr string, p proxy.Proxy, config *Config) (*Server, error) {
 func (s *Server) Start() {
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go proxy.Guard("dns-tcp-listen", func() { s.ListenAndServeTCP(&wg) })
-	go proxy.Guard("dns-u-listen", func() { s.ListenAndServeUDP(&wg) })
+	go proxy.ServeLoop("dns-tcp-listen", func() { s.ListenAndServeTCP(&wg) })
+	go proxy.ServeLoop("dns-u-listen", func() { s.ListenAndServeUDP(&wg) })
 	wg.Wait()
 }
 

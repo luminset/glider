@@ -100,11 +100,7 @@ func (s *UDP) serveSession(session *session) {
 	}
 	defer dstPC.Close()
 
-	go proxy.Guard("udpu", func() {
-		proxy.CopyUDP(session, session.src, dstPC, 2*time.Minute, 5*time.Second)
-		nm.Delete(session.key)
-		close(session.finCh)
-	})
+	s.startCopier(session, dstPC)
 
 	log.F("[udp] %s <-> %s", session.src, proxy.Describe(dialer))
 
@@ -120,6 +116,23 @@ func (s *UDP) serveSession(session *session) {
 			return
 		}
 	}
+}
+
+// startCopier relays packets between the client session and dstPC and releases
+// the session once the copy ends.
+//
+// The release runs from a defer: a panic inside the relay is caught by
+// proxy.Guard, which cannot clean up for us, and a session left in the table
+// keeps finCh open forever - the accept loop then blocks on an unbuffered send
+// to a session nobody reads, silently wedging the whole UDP listener.
+func (s *UDP) startCopier(session *session, dstPC net.PacketConn) {
+	go proxy.Guard("udpu", func() {
+		defer func() {
+			nm.Delete(session.key)
+			close(session.finCh)
+		}()
+		proxy.CopyUDP(session, session.src, dstPC, 2*time.Minute, 5*time.Second)
+	})
 }
 
 type session struct {

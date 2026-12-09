@@ -210,6 +210,10 @@ func (s *session) cancelWrite(req *frameWrite) bool {
 }
 
 func (s *session) writeLoop() {
+	// Same reasoning as readLoop: a panic here must not leave the transport and
+	// its streams alive. Close is idempotent, so the normal exit path is a no-op.
+	defer s.Close()
+
 	for {
 		select {
 		case <-s.done:
@@ -254,6 +258,12 @@ func (s *session) writeLoop() {
 }
 
 func (s *session) readLoop() {
+	// proxy.Guard contains a panic from a malformed frame, but it cannot release
+	// the transport on our behalf: without this defer a panicking read loop
+	// leaves the conn and every stream alive while Serve blocks in
+	// acceptStream() forever.
+	defer s.Close()
+
 	for {
 		f, err := readFrame(s.conn)
 		if err != nil {
