@@ -313,6 +313,47 @@ check=http://www.msftconnecttest.com/connecttest.txt#expect=200
 # apply to that rule's forwarders only.
 familyroute=off
 
+# EXPERIMENTAL: fast fallback when an upstream has no IPv6 path (OFF by default)
+#
+# familyfailfast only takes effect together with familyroute=on AND at least
+# one check* key; on its own it changes nothing. It addresses the case where an
+# upstream proxy accepts a CONNECT for an IPv6 target ("200 Connection
+# established") and only then discovers it has no IPv6 route and closes the
+# tunnel: the client used to wait 5-6 seconds and, because it was told
+# "success", never tried its IPv4 address.
+#
+# With familyfailfast=on glider does four things:
+#   - learns address-family verdicts from REAL dial/relay failures, not just
+#     from probes; a learned verdict expires after 60s so a transient outage
+#     cannot disable a family until restart;
+#   - answers a literal IPv6 destination immediately when the group has no
+#     IPv6-capable forwarder, instead of the optimistic dial;
+#   - recognises a domain with AAAA answers and no A answer and answers
+#     immediately in that situation (resolution is advisory: errors, timeouts
+#     and dual-stack answers leave normal routing untouched);
+#   - peeks a freshly dialed IPv6-shaped upstream connection for 120ms before
+#     telling the client "success", so an upstream that already closed the
+#     tunnel produces an immediate error instead of a stall.
+#
+# IMPORTANT LIMIT - what "fall back to IPv4" means here:
+#   glider cannot rewrite an IPv6 destination into an IPv4 one (that would
+#   break TLS SNI and an upstream's domain-based rules). The actual fallback is
+#   done by the CLIENT walking its address list (Happy Eyeballs). A fast, honest
+#   error is what lets it do so. Clients that let the proxy resolve the name
+#   (--socks5-hostname, HTTP CONNECT with a domain) receive the fast error but
+#   have no address list to fall back to; for those, prefer familyroute=on with
+#   a working check6, or use glider's own DNS so unusable AAAA answers are
+#   suppressed. Local DNS resolution (plain --socks5) is the case that improves.
+#
+# Known limits: the 120ms peek applies only to IPv6-shaped traffic, so normal
+# IPv4 requests pay no extra latency; the domain hint uses the system resolver
+# with a 2s timeout and a 30s cache; learned verdicts are per forwarder, not
+# per destination, so one upstream that reaches public IPv6 but not LAN IPv6
+# cannot be expressed. Verify with real traffic before enabling.
+#
+# familyfailfast=off
+# familyfailfast=on    # requires familyroute=on and at least one check* key
+
 # check interval(seconds)
 checkinterval=30
 
