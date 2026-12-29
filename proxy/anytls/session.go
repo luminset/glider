@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"container/list"
 	"errors"
-	"fmt"
-	"io"
 	"net"
 	"os"
 	"sync"
@@ -15,6 +13,17 @@ import (
 	"github.com/nadoo/glider/proxy"
 )
 
+type targetDialError struct {
+	msg string
+}
+
+func (e *targetDialError) Error() string { return "stream open failed: " + e.msg }
+
+func isTargetDialError(err error) bool {
+	var te *targetDialError
+	return errors.As(err, &te)
+}
+
 type session struct {
 	conn net.Conn
 
@@ -23,7 +32,6 @@ type session struct {
 	writeWake chan struct{}
 	mu        sync.Mutex
 	streams   map[uint32]*stream
-	synack    map[uint32]chan synackResult
 	nextID    atomic.Uint32
 
 	incoming  chan *stream
@@ -59,7 +67,6 @@ func newSession(conn net.Conn) *session {
 	s := &session{
 		conn:      conn,
 		streams:   map[uint32]*stream{},
-		synack:    map[uint32]chan synackResult{},
 		incoming:  make(chan *stream, 32),
 		done:      make(chan struct{}),
 		writeWake: make(chan struct{}, 1),
@@ -88,49 +95,43 @@ func (s *session) acceptStream() (*stream, error) {
 }
 
 func (s *session) openStream() (*stream, error) {
+	return s.openStreamWithDeadline(time.Time{})
+}
+
+func (s *session) openStreamWithDeadline(deadline time.Time) (*stream, error) {
 	id := s.nextID.Add(1) - 1
 	st := newStream(id, s)
+	st.synack = make(chan synackResult, 1)
 	s.mu.Lock()
+	if channelClosed(s.done) {
+		s.mu.Unlock()
+		return nil, s.Err()
+	}
 	s.streams[id] = st
-	s.synack[id] = make(chan synackResult, 1)
 	s.mu.Unlock()
-	if err := s.writeFrame(frame{command: cmdSYN, streamID: id}); err != nil {
+	if err := s.writeFrameWithDeadline(frame{command: cmdSYN, streamID: id}, deadline); err != nil {
 		s.removeStream(id)
+		st.abortSYNACK()
 		return nil, err
 	}
 	return st, nil
 }
 
-func (s *session) waitSYNACK(id uint32, timeout time.Duration) error {
-	s.mu.Lock()
-	ch := s.synack[id]
-	s.mu.Unlock()
-	if ch == nil {
-		return nil
-	}
+func (s *session) writeFrame(f frame) error {
+	return s.writeFrameWithDeadline(f, time.Time{})
+}
+
+func (s *session) writeFrameWithDeadline(f frame, deadline time.Time) error {
 	var timer <-chan time.Time
-	if timeout > 0 {
-		t := time.NewTimer(timeout)
+	if !deadline.IsZero() {
+		wait := time.Until(deadline)
+		if wait <= 0 {
+			return os.ErrDeadlineExceeded
+		}
+		t := time.NewTimer(wait)
 		defer t.Stop()
 		timer = t.C
 	}
-	select {
-	case r, ok := <-ch:
-		if !ok {
-			return s.Err()
-		}
-		if len(r.data) > 0 {
-			return fmt.Errorf("stream open failed: %s", string(r.data))
-		}
-		return nil
-	case <-timer:
-		return errors.New("timeout waiting for SYNACK")
-	case <-s.done:
-		return s.Err()
-	}
-}
-
-func (s *session) writeFrame(f frame) error {
 	req, err := s.queueFrame(f, nil, nil)
 	if err != nil {
 		return err
@@ -140,6 +141,14 @@ func (s *session) writeFrame(f frame) error {
 		return result.err
 	case <-s.done:
 		return s.Err()
+	case <-timer:
+		s.cancelWrite(req)
+		select {
+		case result := <-req.result:
+			return result.err
+		default:
+			return os.ErrDeadlineExceeded
+		}
 	}
 }
 
@@ -267,9 +276,7 @@ func (s *session) readLoop() {
 	for {
 		f, err := readFrame(s.conn)
 		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				s.setErr(err)
-			}
+			s.setErr(err)
 			s.Close()
 			return
 		}
@@ -315,23 +322,18 @@ func (s *session) handleFrame(f frame) error {
 		case <-s.done:
 		}
 	case cmdSYNACK:
-		s.mu.Lock()
-		ch := s.synack[f.streamID]
-		delete(s.synack, f.streamID)
-		s.mu.Unlock()
-		if ch != nil {
-			ch <- synackResult{data: f.data}
-			close(ch)
+		if st := s.getStream(f.streamID); st != nil {
+			st.resolveSYNACK(f.data)
 		}
 	case cmdPSH:
-		st := s.getStream(f.streamID)
-		if st != nil {
+		if st := s.getStream(f.streamID); st != nil {
+			st.resolveSYNACK(nil)
 			st.push(f.data)
 		}
 	case cmdFIN:
-		st := s.getStream(f.streamID)
-		if st != nil {
+		if st := s.getStream(f.streamID); st != nil {
 			st.closeRead()
+			st.abortSYNACK()
 			s.removeStream(f.streamID)
 		}
 	default:
@@ -349,10 +351,6 @@ func (s *session) getStream(id uint32) *stream {
 func (s *session) removeStream(id uint32) {
 	s.mu.Lock()
 	delete(s.streams, id)
-	if ch := s.synack[id]; ch != nil {
-		delete(s.synack, id)
-		close(ch)
-	}
 	s.mu.Unlock()
 }
 
@@ -383,13 +381,9 @@ func (s *session) Close() error {
 		for _, st := range s.streams {
 			st.readDeadline.stop()
 			st.writeDeadline.stop()
-			st.closeRead()
+			st.abortSYNACK()
 		}
 		s.streams = map[uint32]*stream{}
-		for id, ch := range s.synack {
-			delete(s.synack, id)
-			close(ch)
-		}
 		s.mu.Unlock()
 	})
 	return nil

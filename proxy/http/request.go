@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/textproto"
 	"net/url"
@@ -11,7 +12,6 @@ import (
 	"strings"
 
 	"github.com/nadoo/glider/pkg/log"
-	"github.com/nadoo/glider/proxy"
 )
 
 // Methods are http methods from rfc.
@@ -114,24 +114,6 @@ func parseRequest(r *bufio.Reader) (*request, error) {
 		uri = uri[7:]
 	}
 
-	// a bracketed IPv6 literal already contains ':' without carrying a port, so
-	// the port must be taken from the parsed URL instead of looking for ':'.
-	tgt := u.Host
-	if tgt == "" {
-		// origin-form request ("GET /path HTTP/1.1"): the authority is not in the
-		// request URI at all, it is in the Host header. Without this fallback the
-		// target became ":80" and every such request failed with 502.
-		tgt = header.Get("Host")
-		if tgt == "" {
-			return nil, fmt.Errorf("origin-form request %q carries no Host header, "+
-				"so the target host is unknown", uri)
-		}
-	}
-	// SetDefaultPort appends the default port only when it is missing and keeps
-	// an IPv6 literal bracketed exactly once, so "example.com", "example.com:8080",
-	// "[::1]" and "[::1]:8080" all come out usable.
-	tgt = proxy.SetDefaultPort(tgt, "80")
-
 	req := &request{
 		method:    method,
 		uri:       uri,
@@ -139,13 +121,13 @@ func parseRequest(r *bufio.Reader) (*request, error) {
 		auth:      auth,
 		header:    header,
 		rawHeader: rawHeader,
-		target:    tgt,
 	}
 
 	if u.IsAbs() {
 		req.absuri = u.String()
-		u.Scheme, u.Host = "", ""
-		req.ruri = u.String()
+		relative := *u
+		relative.Scheme, relative.Host = "", ""
+		req.ruri = relative.String()
 	} else {
 		req.ruri = u.String()
 		base, err := url.Parse("http://" + header.Get("Host"))
@@ -155,6 +137,17 @@ func parseRequest(r *bufio.Reader) (*request, error) {
 		u = base.ResolveReference(u)
 		req.absuri = u.String()
 	}
+
+	port := u.Port()
+	if port == "" {
+		port = "80"
+	}
+	host := u.Hostname()
+	if host == "" {
+		return nil, fmt.Errorf("origin-form request %q carries no Host header, "+
+			"so the target host is unknown", uri)
+	}
+	req.target = net.JoinHostPort(host, port)
 
 	return req, nil
 }

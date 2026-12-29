@@ -19,6 +19,8 @@
 .vscode
 .zed
 .DS_Store
+AGENTS.md
+CLAUDE.md
 
 # local workbench notes (memory, upstream handoff, rendered previews) --
 # may contain internal addresses, keep them out of the repository
@@ -29,7 +31,7 @@
 .gocache/
 dev*.go
 
-*_test.go
+#*_test.go
 
 dist
 
@@ -42,7 +44,7 @@ dist
 config/rules.d/*.rule
 config/rules.d/*.list
 
-glider
+/glider
 /bak/
 /rules.d/
 

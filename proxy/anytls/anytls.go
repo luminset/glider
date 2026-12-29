@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/nadoo/glider/proxy"
@@ -28,6 +29,11 @@ type AnyTLS struct {
 
 	synackTimeout time.Duration
 	padding       paddingScheme
+
+	idleMu      sync.Mutex
+	idle        []idleSession
+	idleTimer   *time.Timer
+	idleTimeout time.Duration
 }
 
 func NewAnyTLS(s string, d proxy.Dialer, p proxy.Proxy) (*AnyTLS, error) {
@@ -48,6 +54,7 @@ func NewAnyTLS(s string, d proxy.Dialer, p proxy.Proxy) (*AnyTLS, error) {
 		keyFile:       query.Get("key"),
 		fallback:      query.Get("fallback"),
 		synackTimeout: 10 * time.Second,
+		idleTimeout:   30 * time.Second,
 	}
 	if a.password == "" {
 		return nil, errors.New("[anytls] password must be specified")
@@ -64,6 +71,13 @@ func NewAnyTLS(s string, d proxy.Dialer, p proxy.Proxy) (*AnyTLS, error) {
 			return nil, fmt.Errorf("[anytls] invalid synackTimeout: %s", err)
 		}
 		a.synackTimeout = d
+	}
+	if timeout := query.Get("idleSessionTimeout"); timeout != "" {
+		d, err := time.ParseDuration(timeout)
+		if err != nil {
+			return nil, fmt.Errorf("[anytls] invalid idleSessionTimeout: %s", err)
+		}
+		a.idleTimeout = d
 	}
 	if scheme := query.Get("paddingScheme"); scheme != "" {
 		a.padding, err = parsePaddingScheme(scheme)
@@ -84,7 +98,12 @@ func (s *AnyTLS) Addr() string {
 }
 
 func loadClientTLSConfig(serverName, certFile string, skipVerify bool) (*tls.Config, error) {
-	conf := &tls.Config{ServerName: serverName, InsecureSkipVerify: skipVerify, MinVersion: tls.VersionTLS12}
+	conf := &tls.Config{
+		ServerName:         serverName,
+		InsecureSkipVerify: skipVerify,
+		MinVersion:         tls.VersionTLS12,
+		ClientSessionCache: tls.NewLRUClientSessionCache(0),
+	}
 	if certFile != "" {
 		certData, err := os.ReadFile(certFile)
 		if err != nil {
