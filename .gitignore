@@ -31,7 +31,8 @@ CLAUDE.md
 .gocache/
 dev*.go
 
-#*_test.go
+# local-only whitebox tests (kept out of the public repo)
+zz_*_test.go
 
 dist
 
