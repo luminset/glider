@@ -173,6 +173,10 @@ func (s *HTTP) servHTTPS(r *request, c net.Conn) {
 		// record remote conn failure only
 		if !strings.Contains(err.Error(), s.addr) {
 			s.proxy.Record(dialer, false)
+			// EXPERIMENTAL fast-fallback: attribute the failure to the
+			// destination's address family so an upstream with no IPv6 path is
+			// learned fast instead of rediscovered on every request.
+			proxy.ReportFailure(s.proxy, dialer, r.uri)
 		}
 	}
 }
@@ -257,6 +261,9 @@ func (s *HTTP) servHTTP(req *request, c *proxy.Conn) {
 	}
 	_, err = rc.Write(buf.Bytes())
 	if err != nil {
+		// EXPERIMENTAL fast-fallback: the upstream is already gone before it
+		// could take the request. Attribute it to the destination family.
+		proxy.ReportFailure(s.proxy, dialer, req.target)
 		if errorPageEnabled() {
 			texts := textsFor(req.rawHeader.Get("Accept-Language"))
 			sendErrorPage(c, req.proto, "502 Bad Gateway", errorPage{
@@ -306,6 +313,10 @@ func (s *HTTP) servHTTP(req *request, c *proxy.Conn) {
 	tpr := textproto.NewReader(r)
 	line, err := tpr.ReadLine()
 	if err != nil {
+		// EXPERIMENTAL fast-fallback: "Upstream closed connection" is the
+		// clearest evidence that this upstream cannot serve the destination's
+		// address family. Learn it instead of rediscovering it per request.
+		proxy.ReportFailure(s.proxy, dialer, req.target)
 		if errorPageEnabled() {
 			texts := textsFor(req.rawHeader.Get("Accept-Language"))
 			sendErrorPage(c, req.proto, "502 Bad Gateway", errorPage{

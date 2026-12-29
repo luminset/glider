@@ -82,6 +82,8 @@ check=file://SCRIPT_PATH: run a check script, healthy when exitcode=0, env vars:
 check=disable: disable health check`)
 	flag.StringVar(&conf.Strategy.FamilyRoute, "familyroute", "off",
 		"EXPERIMENTAL: family-aware routing and per-family probing, off|on (default off). check4/check6/check4udp/check6udp are ignored until this is explicitly on")
+	flag.StringVar(&conf.Strategy.FamilyFailFast, "familyfailfast", "off",
+		"EXPERIMENTAL (requires familyroute=on and at least one check* key): learn family failures from real connections and answer a known-unusable family immediately so clients fall back to IPv4, off|on (default off)")
 	flag.StringVar(&conf.Strategy.Check4, "check4", "",
 		"EXPERIMENTAL (requires familyroute=on): IPv4 TCP capability check, e.g. tcp://1.1.1.1:443. Empty means IPv4 is never probed; a domain check is not reused because it can resolve AAAA")
 	flag.StringVar(&conf.Strategy.Check6, "check6", "",

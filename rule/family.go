@@ -70,6 +70,19 @@ type familyState struct {
 	// because a probe says so" from "unavailable because a few dials failed":
 	// only the former has a writer that can lift the verdict again.
 	probed atomic.Uint32
+
+	// badUntil is a UnixNano deadline for a verdict learned purely from real
+	// dial/relay failures (EXPERIMENTAL fast-fallback). With no probe to lift
+	// it, the verdict must expire on its own or a short upstream outage would
+	// disable the family until restart. Zero means "not a learned verdict".
+	badUntil atomic.Int64
+
+	// relayFailures counts failures observed AFTER the dial itself succeeded
+	// (an upstream that answered CONNECT 200 and then closed the tunnel). It is
+	// kept separate from failures on purpose: Forwarder.Dial clears failures on
+	// every successful dial, so a counter living there could never reach the
+	// threshold for exactly the "optimistic success" case we want to learn.
+	relayFailures atomic.Uint32
 }
 
 const (

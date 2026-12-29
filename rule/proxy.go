@@ -24,11 +24,15 @@ type Proxy struct {
 	domainMap sync.Map
 	ipMap     sync.Map
 	cidrs     []cidrRule
+
+	// resolver is only consulted by the EXPERIMENTAL fast-fallback path, to
+	// recognise a domain that has AAAA answers and no A answer.
+	resolver *familyResolver
 }
 
 // NewProxy returns a new rule proxy.
 func NewProxy(mainForwarders []string, mainStrategy *Strategy, rules []*Config) *Proxy {
-	rd := &Proxy{main: NewFwdrGroup("main", mainForwarders, mainStrategy)}
+	rd := &Proxy{main: NewFwdrGroup("main", mainForwarders, mainStrategy), resolver: newFamilyResolver()}
 	cidrGroups := make(map[netip.Prefix]*FwdrGroup)
 
 	for _, r := range rules {
@@ -98,13 +102,103 @@ func NewProxy(mainForwarders []string, mainStrategy *Strategy, rules []*Config) 
 // probed family has no available forwarder we log and continue; returning an
 // error here used to make a literal-IP connection fail before any dial was
 // attempted, even though the disabled fallback would have worked.
+//
+// EXPERIMENTAL fast-fallback (familyfailfast=on, off by default) adds the
+// opposite answer for a family whose unusability was learned from *real*
+// connection failures: a fast negative reply instead of an optimistic success
+// that only fails seconds later. That is what lets a client with an address
+// list (Happy Eyeballs) move on to IPv4 immediately.
 func (p *Proxy) Dial(network, addr string) (net.Conn, proxy.Dialer, error) {
 	group := p.findDialer(addr)
-	if fam := targetFamily(addr); fam != familyAny && !group.SupportsFamily(fam) {
-		log.F("[rule] %s %s: no %s-capable forwarder (EXPERIMENTAL family routing, fail-open); trying group anyway",
-			group.name, addr, fam)
+	group.refreshLearned()
+	fam := targetFamily(addr)
+
+	if !group.failFast {
+		// Established behaviour: advisory gate, always dial.
+		if fam != familyAny && !group.SupportsFamily(fam) {
+			log.F("[rule] %s %s: no %s-capable forwarder (EXPERIMENTAL family routing, fail-open); trying group anyway",
+				group.name, addr, fam)
+		}
+		return group.Dial(network, addr)
 	}
-	return group.Dial(network, addr)
+
+	// Fast negative answers. These only fire on a learned (cooldown-backed)
+	// verdict, never on a bare probe miss, so a temporarily unreachable check
+	// target cannot black-hole a working family.
+	if fam == familyV6 && !group.SupportsFamily(familyV6) {
+		log.F("[rule] %s %s: no IPv6-capable forwarder (EXPERIMENTAL fast-fallback); answering immediately so the client can try IPv4",
+			group.name, addr)
+		return nil, group.NextDialer(addr), familyUnavailable(addr, fam,
+			"no IPv6-capable forwarder, learned from connection failures")
+	}
+	if fam == familyAny && p.aaaaOnlyUnroutable(group, addr) {
+		log.F("[rule] %s %s: AAAA-only destination and no IPv6-capable forwarder (EXPERIMENTAL fast-fallback); answering immediately",
+			group.name, addr)
+		return nil, group.NextDialer(addr), familyUnavailable(addr, familyV6,
+			"AAAA-only destination and no IPv6-capable forwarder")
+	}
+
+	c, nd, err := group.Dial(network, addr)
+	if err != nil {
+		return c, nd, err
+	}
+
+	// Some upstream proxies answer CONNECT with 200 before discovering they
+	// have no route to an IPv6 target, then close the tunnel. Peek before we
+	// tell the client "success": if the upstream is already gone, fail now and
+	// record the family, instead of letting the client wait 5-6 seconds.
+	if p.probeNeeded(group, addr, fam) {
+		// Dialers that do not buffer their reads (direct, socks5, ...) still
+		// need a non-consuming peek. Wrapping is safe: proxy.Relay unwraps
+		// *proxy.Conn in underlyingWriter, and Peek never consumes bytes.
+		if _, ok := c.(interface{ Peek(int) ([]byte, error) }); !ok {
+			c = proxy.NewConn(c)
+		}
+		if upstreamClosed(c, upstreamProbeWait) {
+			c.Close()
+			group.ReportFailure(nd, addr)
+			log.F("[rule] %s %s: upstream closed the %s connection before any data (EXPERIMENTAL fast-fallback); answering immediately",
+				group.name, addr, fam)
+			return nil, nd, familyUnavailable(addr, fam, "upstream closed the connection before any data")
+		}
+	}
+	return c, nd, nil
+}
+
+// aaaaOnlyUnroutable reports whether addr is a domain with only AAAA answers
+// while its group has no usable IPv6 forwarder. Resolution is advisory: any
+// error or a dual-stack answer leaves routing unchanged.
+func (p *Proxy) aaaaOnlyUnroutable(group *FwdrGroup, addr string) bool {
+	if group.SupportsFamily(familyV6) {
+		return false
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	return p.resolver.onlyAAAA(host)
+}
+
+// probeNeeded decides whether a fresh upstream connection should be peeked
+// before the optimistic success reply. Only IPv6-shaped traffic is inspected,
+// so ordinary IPv4 requests pay no extra latency.
+func (p *Proxy) probeNeeded(group *FwdrGroup, addr string, fam family) bool {
+	if fam == familyV6 {
+		return true
+	}
+	if fam != familyAny {
+		return false
+	}
+	// A domain that resolves to AAAA only is IPv6-shaped even though
+	// targetFamily calls it "any": the upstream, not glider, resolves it.
+	return p.aaaaOnlyUnroutable(group, addr)
+}
+
+// ReportFailure implements proxy.FailureReporter. It attributes a real relay
+// failure to the destination's address family so the group can learn that an
+// upstream has no usable IPv6 path.
+func (p *Proxy) ReportFailure(dialer proxy.Dialer, addr string) {
+	p.findDialer(addr).ReportFailure(dialer, addr)
 }
 
 // DialUDP connects to the given address via the proxy.
@@ -114,9 +208,20 @@ func (p *Proxy) Dial(network, addr string) (net.Conn, proxy.Dialer, error) {
 // error before the group gets a chance to use its disabled fallback.
 func (p *Proxy) DialUDP(network, addr string) (pc net.PacketConn, dialer proxy.UDPDialer, err error) {
 	group := p.findDialer(addr)
+	group.refreshLearned()
 	// Gate on the UDP capability, not the TCP one: a forwarder that carries TCP
 	// can still be a black hole for UDP.
 	if fam := targetFamily(addr); fam != familyAny && !group.SupportsFamilyUDP(fam) {
+		if group.failFast {
+			log.F("[rule] %s %s: no %s UDP-capable forwarder (EXPERIMENTAL fast-fallback); answering immediately",
+				group.name, addr, fam)
+			var ud proxy.UDPDialer
+			if d, ok := group.NextDialerUDP(addr).(proxy.UDPDialer); ok {
+				ud = d
+			}
+			return nil, ud, familyUnavailable(addr, fam,
+				"no UDP-capable forwarder for this family")
+		}
 		log.F("[rule] %s %s: no %s UDP-capable forwarder (EXPERIMENTAL family routing, fail-open); trying group anyway",
 			group.name, addr, fam)
 	}
@@ -127,7 +232,9 @@ func (p *Proxy) DialUDP(network, addr string) (pc net.PacketConn, dialer proxy.U
 // IPv6 forwarder. It is used by the DNS server to suppress AAAA answers when
 // there is no way to carry IPv6 traffic.
 func (p *Proxy) SupportsIPv6For(dst string) bool {
-	return p.findDialer(dst).SupportsFamily(familyV6)
+	group := p.findDialer(dst)
+	group.refreshLearned()
+	return group.SupportsFamily(familyV6)
 }
 
 // findDialer returns a dialer by dstAddr according to rule.

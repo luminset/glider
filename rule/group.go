@@ -43,6 +43,12 @@ type FwdrGroup struct {
 	// off" really means the old path and not just "probes are ignored".
 	famMode bool
 
+	// failFast selects the EXPERIMENTAL fast-fallback behaviour: learn family
+	// verdicts from real connection failures and let Proxy.Dial answer a known
+	// unusable family immediately, so the client can move on to its next
+	// address (IPv4) instead of waiting for a timeout. Off by default.
+	failFast bool
+
 	// probe4/probe6/probe4UDP/probe6UDP record whether a health check actually
 	// runs for that family. They are fixed at construction time, because a
 	// family nobody probes can only be marked broken by dial failures and can
@@ -119,7 +125,9 @@ func newFwdrGroup(name string, fwdrs []*Forwarder, c *Strategy) *FwdrGroup {
 	}
 
 	familyMode := c.familyMode()
+	failFast := c.familyFailFast()
 	p.famMode = familyMode
+	p.failFast = failFast
 	p.probe4 = familyMode && c.v4CheckTarget() != ""
 	p.probe6 = familyMode && familyCheckEnabled(c.Check6)
 	p.probe4UDP = familyMode && familyCheckEnabled(c.Check4UDP)
@@ -127,8 +135,15 @@ func newFwdrGroup(name string, fwdrs []*Forwarder, c *Strategy) *FwdrGroup {
 
 	if familyMode {
 		log.F("[group] %s: EXPERIMENTAL family-aware routing ENABLED (familyroute=on); probe results may affect route selection, UDP gating and AAAA suppression", name)
+		if failFast {
+			log.F("[group] %s: EXPERIMENTAL family fast-fallback ENABLED (familyfailfast=on); learned %s cooldown, upstream pre-answer peek %s",
+				name, learnedBadCooldown, upstreamProbeWait)
+		}
 	} else if c.familyCheckConfigured() {
 		log.F("[group] %s: EXPERIMENTAL family-aware routing is DISABLED by default; check4/check6/check4udp/check6udp ignored until familyroute=on is set", name)
+	}
+	if c.familyFailFastOn() && !familyMode {
+		log.F("[group] %s: familyfailfast=on ignored (requires familyroute=on and at least one check* key)", name)
 	}
 
 	// Same two conditions Check() bails out on in the non-family path.
@@ -137,6 +152,7 @@ func newFwdrGroup(name string, fwdrs []*Forwarder, c *Strategy) *FwdrGroup {
 	for _, f := range fwdrs {
 		f.SetGroup(name)
 		f.SetFamilyMode(familyMode)
+		f.SetLearnMode(failFast)
 		f.AddHandler(p.onStatusChanged)
 		f.AddFamilyHandler(p.onFamilyChanged)
 		f.AddFamilyUDPHandler(p.onFamilyUDPChanged)
@@ -358,7 +374,10 @@ func (p *FwdrGroup) supportsFamily(fam family, udp bool) bool {
 	// "no" here would turn three unlucky dials into a permanent verdict - and
 	// for IPv6 that verdict also suppresses AAAA answers in the dns server,
 	// which takes the whole family offline instead of one forwarder.
-	if !p.probed(fam, udp) {
+	//
+	// The EXPERIMENTAL fast-fallback mode is the exception: learned verdicts
+	// carry a cooldown, so they can safely take part in the check below.
+	if !p.probed(fam, udp) && !p.failFast {
 		return len(p.fwdrs) > 0
 	}
 
@@ -383,6 +402,39 @@ func (p *FwdrGroup) supportsFamily(fam family, udp bool) bool {
 		}
 	}
 	return false
+}
+
+// refreshLearned lifts expired learned verdicts and rebuilds the available
+// lists. It is called before a routing decision, outside init(), so the group
+// lock is never re-entered from a member lookup.
+func (p *FwdrGroup) refreshLearned() {
+	if !p.failFast {
+		return
+	}
+	for _, f := range p.fwdrs {
+		for _, fam := range []family{familyV4, familyV6} {
+			if f.ExpireLearnedBad(fam) {
+				p.onFamilyChanged(f, fam)
+			}
+		}
+	}
+}
+
+// ReportFailure attributes a real relay failure to the destination's address
+// family. It is a no-op outside the EXPERIMENTAL fast-fallback mode, so the
+// established Record behaviour is untouched. A domain target has no family to
+// attribute the failure to and is deliberately ignored.
+func (p *FwdrGroup) ReportFailure(dialer proxy.Dialer, addr string) {
+	if !p.failFast {
+		return
+	}
+	fwdr, ok := dialer.(*Forwarder)
+	if !ok {
+		return
+	}
+	if fam := targetFamily(addr); fam != familyAny {
+		fwdr.IncRelayFailuresFor(fam)
+	}
 }
 
 // probed reports whether a health check runs for the given family.

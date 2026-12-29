@@ -30,6 +30,23 @@ type GroupNamer interface {
 	GroupName() string
 }
 
+// FailureReporter is an optional interface for proxies that can attribute a
+// relay failure to the destination address (and therefore its address family).
+// Servers should call it in addition to Record when a relay error came from
+// the remote side; a proxy that does not implement it simply keeps the old
+// behaviour. Defined here so protocol packages need not import rule.
+type FailureReporter interface {
+	ReportFailure(dialer Dialer, addr string)
+}
+
+// ReportFailure reports a remote-side relay failure to proxies that implement
+// FailureReporter. It is a no-op for every other proxy.
+func ReportFailure(p Proxy, dialer Dialer, addr string) {
+	if r, ok := p.(FailureReporter); ok {
+		r.ReportFailure(dialer, addr)
+	}
+}
+
 // Describe renders a dialer for logging: "addr", or "addr (group)" when the
 // dialer can say which forwarder group served it.
 //

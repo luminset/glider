@@ -98,6 +98,8 @@ func (s *Socks5) Serve(c net.Conn) {
 		// record remote conn failure only
 		if !strings.Contains(err.Error(), s.addr) {
 			s.proxy.Record(dialer, false)
+			// EXPERIMENTAL fast-fallback: see proxy/http/server.go.
+			proxy.ReportFailure(s.proxy, dialer, tgt.String())
 		}
 	}
 }

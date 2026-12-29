@@ -32,6 +32,9 @@ type Forwarder struct {
 
 	families       [familySlots]familyState
 	familyMode     atomic.Bool
+	// learnMode enables verdicts learned from real dial/relay failures without
+	// a probe (EXPERIMENTAL fast-fallback). Off by default.
+	learnMode      atomic.Bool
 	familyHandlers []func(*Forwarder, family)
 
 	familyUDPHandlers []func(*Forwarder, family)
@@ -220,6 +223,18 @@ func (f *Forwarder) SetFamilyMode(mode bool) {
 	f.familyMode.Store(mode)
 }
 
+// SetLearnMode enables verdicts learned from real connection failures. It is
+// only set by the EXPERIMENTAL fast-fallback path; with it off, a family that
+// nobody probes can never be marked unavailable (the upstream behaviour).
+func (f *Forwarder) SetLearnMode(mode bool) {
+	f.learnMode.Store(mode)
+}
+
+// LearnMode reports whether learned family verdicts are enabled.
+func (f *Forwarder) LearnMode() bool {
+	return f.learnMode.Load()
+}
+
 // SetFamilyProbed records whether a probe of the given kind is configured for
 // the family. Dialogue failures may only push a family to "unavailable" when a
 // probe exists, because the probe loop is the only writer that can lift the
@@ -311,7 +326,12 @@ func (f *Forwarder) SetFamilyStatus(fam family, status uint32) {
 
 	if status == familyStatusOK {
 		f.families[idx].failures.Store(0)
+		f.families[idx].relayFailures.Store(0)
+		f.families[idx].badUntil.Store(0)
 		f.Enable()
+	} else if status == familyStatusUnknown {
+		f.families[idx].badUntil.Store(0)
+		f.families[idx].relayFailures.Store(0)
 	} else if status == familyStatusBad &&
 		f.FamilyStatus(familyV4) == familyStatusBad &&
 		f.FamilyStatus(familyV6) == familyStatusBad &&
@@ -325,6 +345,79 @@ func (f *Forwarder) SetFamilyStatus(fam family, status uint32) {
 	for _, h := range f.familyHandlers {
 		h(f, fam)
 	}
+}
+
+// IncRelayFailuresFor records a failure that happened after the dial itself
+// succeeded, and learns the family once the threshold is reached. It is only
+// active in the EXPERIMENTAL fast-fallback mode. See familyState.relayFailures
+// for why this uses its own counter instead of IncFailuresFor.
+func (f *Forwarder) IncRelayFailuresFor(fam family) {
+	if !f.learnMode.Load() || fam == familyAny {
+		return
+	}
+	idx := familyIndex(fam)
+	if idx < 0 {
+		return
+	}
+	st := &f.families[idx]
+	n := st.relayFailures.Add(1)
+	limit := f.MaxFailures()
+	if limit == 0 {
+		return
+	}
+	if n < uint32(limit) {
+		log.F("[forwarder] %s(%d) %s upstream-closed failure (%d/%d), keeping capability",
+			f.addr, f.Priority(), fam, n, limit)
+		return
+	}
+	st.relayFailures.Store(0)
+	f.SetLearnedFamilyBad(fam)
+}
+
+// SetLearnedFamilyBad marks a family unusable based on real dial/relay
+// failures, even when no health check exists for that family. The verdict
+// carries a cooldown so a transient upstream outage cannot disable the family
+// until restart. Only reachable from the EXPERIMENTAL fast-fallback path.
+func (f *Forwarder) SetLearnedFamilyBad(fam family) {
+	idx := familyIndex(fam)
+	if idx < 0 {
+		return
+	}
+	st := &f.families[idx]
+	st.badUntil.Store(time.Now().Add(learnedBadCooldown).UnixNano())
+
+	old := st.status.Swap(familyStatusBad)
+	if old == familyStatusBad {
+		return
+	}
+	log.F("[forwarder] %s(%d) learned %s unavailable from connection failures (cooldown %s)",
+		f.addr, f.Priority(), fam, learnedBadCooldown)
+	for _, h := range f.familyHandlers {
+		h(f, fam)
+	}
+}
+
+// ExpireLearnedBad lifts an expired learned verdict. The group calls this
+// before consulting family state and then rebuilds its available lists, which
+// keeps recovery out of the lock held by init().
+func (f *Forwarder) ExpireLearnedBad(fam family) bool {
+	idx := familyIndex(fam)
+	if idx < 0 {
+		return false
+	}
+	st := &f.families[idx]
+	until := st.badUntil.Load()
+	if until == 0 || time.Now().UnixNano() < until {
+		return false
+	}
+	if !st.status.CompareAndSwap(familyStatusBad, familyStatusUnknown) {
+		return false
+	}
+	st.badUntil.Store(0)
+	st.relayFailures.Store(0)
+	log.F("[forwarder] %s(%d) %s learned verdict expired, capability is unknown again",
+		f.addr, f.Priority(), fam)
+	return true
 }
 
 // SetFamilyLatency records the latency measured for the given family.
@@ -368,8 +461,16 @@ func (f *Forwarder) IncFailuresFor(fam family) {
 			// No probe for this family: nothing would ever lift the verdict, so
 			// a transient streak of dial failures must not create one. The count
 			// is still kept and logged, which is what the operator can act on.
-			log.F("[forwarder] %s(%d) reaches %s maxfailures: %d (no %s probe configured, capability kept)",
+			// The EXPERIMENTAL fast-fallback mode is the exception: there the
+			// verdict is learned from real connections and expires on its own.
+			if !f.learnMode.Load() {
+				log.F("[forwarder] %s(%d) reaches %s maxfailures: %d (no %s probe configured, capability kept)",
+					f.addr, f.Priority(), fam, f.MaxFailures(), fam)
+				return
+			}
+			log.F("[forwarder] %s(%d) reaches %s maxfailures: %d (learned from connections, no %s probe)",
 				f.addr, f.Priority(), fam, f.MaxFailures(), fam)
+			f.SetLearnedFamilyBad(fam)
 			return
 		}
 		log.F("[forwarder] %s(%d) reaches %s maxfailures: %d",
