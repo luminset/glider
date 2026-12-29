@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -52,6 +53,27 @@ func newChecker(check string, timeout time.Duration) (Checker, error) {
 	}
 
 	return nil, fmt.Errorf("unknown scheme in check config `%s`", check)
+}
+
+// checkTargetIsIPv4Literal reports whether a check target names an IPv4
+// literal rather than a host name. The generic check is often a domain such as
+// cp.cloudflare.com; using it as the IPv4 probe lets the resolver pick AAAA and
+// makes a working IPv4 path look broken when the host/upstream has no IPv6.
+func checkTargetIsIPv4Literal(check string) bool {
+	if !strings.Contains(check, "://") {
+		check += "://"
+	}
+
+	u, err := url.Parse(check)
+	if err != nil || u.Scheme == "file" {
+		return false
+	}
+
+	ip, err := netip.ParseAddr(u.Hostname())
+	if err != nil {
+		return false
+	}
+	return ip.Unmap().Is4()
 }
 
 // newUDPCheckerFromConfig returns a UDP checker for a check4udp / check6udp

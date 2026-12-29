@@ -83,7 +83,7 @@ check=disable: disable health check`)
 	flag.StringVar(&conf.Strategy.FamilyRoute, "familyroute", "off",
 		"EXPERIMENTAL: family-aware routing and per-family probing, off|on (default off). check4/check6/check4udp/check6udp are ignored until this is explicitly on")
 	flag.StringVar(&conf.Strategy.Check4, "check4", "",
-		"EXPERIMENTAL (requires familyroute=on): IPv4 TCP capability check, e.g. tcp://1.1.1.1:443. Empty falls back to -check")
+		"EXPERIMENTAL (requires familyroute=on): IPv4 TCP capability check, e.g. tcp://1.1.1.1:443. Empty means IPv4 is never probed; a domain check is not reused because it can resolve AAAA")
 	flag.StringVar(&conf.Strategy.Check6, "check6", "",
 		"EXPERIMENTAL (requires familyroute=on): IPv6 TCP capability check, e.g. tcp://[2606:4700:4700::1111]:443. Empty means IPv6 is never probed")
 	flag.StringVar(&conf.Strategy.Check4UDP, "check4udp", "",

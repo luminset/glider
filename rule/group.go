@@ -173,9 +173,9 @@ func (c *Strategy) familyMode() bool {
 }
 
 // v4CheckTarget returns the check config used for IPv4 TCP probes: check4 when
-// it is set, otherwise the generic check - a forwarder resolves its target
-// itself, so a generic target still exercises the IPv4 path. An explicit
-// "disable" wins over the generic fallback.
+// it is set, otherwise the generic check only if it is an explicit IPv4
+// literal. A domain check is not a valid IPv4 probe: the resolver may choose
+// AAAA and make a working IPv4 path look broken.
 func (c *Strategy) v4CheckTarget() string {
 	if v := strings.TrimSpace(c.Check4); v != "" {
 		if familyCheckEnabled(v) {
@@ -183,7 +183,7 @@ func (c *Strategy) v4CheckTarget() string {
 		}
 		return ""
 	}
-	if familyCheckEnabled(c.Check) {
+	if familyCheckEnabled(c.Check) && checkTargetIsIPv4Literal(c.Check) {
 		return c.Check
 	}
 	return ""

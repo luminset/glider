@@ -299,8 +299,9 @@ check=http://www.msftconnecttest.com/connecttest.txt#expect=200
 #     after enabling. Prefer leaving this off unless you specifically need it.
 #
 # check4 / check6 are TCP probes (same syntax as check=). check4 left empty
-# falls back to the generic check above; check6 left empty means IPv6 is never
-# probed. Check4UDP / check6udp format: HOST[:PORT] or udp://HOST[:PORT],
+# means IPv4 is never probed (a generic domain check is not reused because it
+# can resolve AAAA); set an IPv4 literal such as tcp://1.1.1.1:443. check6
+# left empty means IPv6 is never probed. Check4UDP / check6udp format: HOST[:PORT] or udp://HOST[:PORT],
 # port defaults to 53.
 #
 # check4=tcp://1.1.1.1:443
