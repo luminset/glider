@@ -110,6 +110,10 @@ func newManager(rules []*rule.Config, b backend) (*Manager, error) {
 	return m, nil
 }
 
+// HasSetConfig reports whether any rule requests ipset/nftset management.
+// main uses it on non-Linux builds to explain once that those lines are ignored.
+func HasSetConfig(rules []*rule.Config) bool { return hasSetConfig(rules) }
+
 func hasSetConfig(rules []*rule.Config) bool {
 	for _, config := range rules {
 		if config.IPSet != "" || config.NFTSet != "" {

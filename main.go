@@ -58,10 +58,17 @@ func main() {
 	// global rule proxy
 	pxy := rule.NewProxy(config.Forwards, &config.Strategy, config.rules)
 
-	// ipset and nftables set manager
-	netsetM, err := netset.NewManager(config.rules)
-	if err != nil {
-		log.Printf("[netset] create manager error: %s", err)
+	// ipset and nftables set manager (Linux only; build tags exclude the
+	// backend elsewhere, so decide on the platform before calling NewManager).
+	var netsetM *netset.Manager
+	if netset.Supported() {
+		var err error
+		netsetM, err = netset.NewManager(config.rules)
+		if err != nil {
+			log.Printf("[netset] create manager error: %s", err)
+		}
+	} else if netset.HasSetConfig(config.rules) {
+		log.F("[netset] ipset/nftset rules are Linux-only and ignored on %s", runtime.GOOS)
 	}
 	if netsetM != nil {
 		defer func() {
