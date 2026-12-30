@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"os/signal"
+	"runtime"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -21,7 +24,37 @@ var (
 	config  = parseConfig()
 )
 
+// versionLine renders the one-line startup banner. It uses log.Printf rather
+// than log.F so every run identifies its build even with -verbose off; custom
+// builds inject the suffix via -ldflags "-X main.version=0.17.0-NOHAFIXn".
+func versionLine() string {
+	suffix := ""
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		var rev, modified string
+		for _, s := range bi.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				rev = s.Value
+			case "vcs.modified":
+				modified = s.Value
+			}
+		}
+		if rev != "" {
+			if len(rev) > 12 {
+				rev = rev[:12]
+			}
+			suffix += " commit=" + rev
+		}
+		if modified == "true" {
+			suffix += " dirty"
+		}
+	}
+	return fmt.Sprintf("glider %s (%s/%s, %s%s)", version, runtime.GOOS, runtime.GOARCH, runtime.Version(), suffix)
+}
+
 func main() {
+	log.Printf("[startup] %s", versionLine())
+
 	// global rule proxy
 	pxy := rule.NewProxy(config.Forwards, &config.Strategy, config.rules)
 

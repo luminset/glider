@@ -56,6 +56,7 @@ func parseConfig() *Config {
 
 	scheme := flag.String("scheme", "", "show help message of proxy scheme, use 'all' to see all schemes")
 	example := flag.Bool("example", false, "show usage examples")
+	showVersion := flag.Bool("version", false, "print version and exit")
 
 	flag.BoolVar(&conf.Verbose, "verbose", false, "verbose mode")
 	flag.IntVar(&conf.LogFlags, "logflags", 19, "do not change it if you do not know what it is, ref: https://pkg.go.dev/log#pkg-constants")
@@ -134,6 +135,11 @@ check=disable: disable health check`)
 
 	if *example {
 		fmt.Fprint(flag.Output(), examples)
+		os.Exit(0)
+	}
+
+	if *showVersion {
+		fmt.Fprintln(flag.Output(), "glider "+version)
 		os.Exit(0)
 	}
 
