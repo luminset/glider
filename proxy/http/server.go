@@ -168,6 +168,29 @@ func (s *HTTP) servHTTPS(r *request, c net.Conn) {
 
 	log.F("[https] %s <-> %s via %s", c.RemoteAddr(), r.uri, proxy.Describe(dialer))
 
+	if proxy.FastFallbackEnabled(s.proxy) {
+		cBytes, uBytes, upstreamEOF, err := proxy.RelayTunnel(c, rc)
+		silentClose := upstreamEOF && cBytes > 0 && uBytes == 0
+		if err != nil {
+			log.F("[https] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), r.uri, proxy.Describe(dialer), err)
+			// record remote conn failure only
+			if !strings.Contains(err.Error(), s.addr) {
+				s.proxy.Record(dialer, false)
+				proxy.ReportFailure(s.proxy, dialer, r.uri)
+			}
+		} else if silentClose {
+			// Copy swallows io.EOF, so Relay returns nil when the upstream
+			// accepts CONNECT and then gracefully closes after the client's
+			// first bytes. Without this check the family is never learned and
+			// every IPv6 request rediscovers the same 5-6s failure.
+			log.F("[https] %s <-> %s via %s, upstream closed tunnel without a byte after %d client bytes (EXPERIMENTAL fast-fallback); learning family failure",
+				c.RemoteAddr(), r.uri, proxy.Describe(dialer), cBytes)
+			s.proxy.Record(dialer, false)
+			proxy.ReportFailure(s.proxy, dialer, r.uri)
+		}
+		return
+	}
+
 	if err = proxy.Relay(c, rc); err != nil {
 		log.F("[https] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), r.uri, proxy.Describe(dialer), err)
 		// record remote conn failure only

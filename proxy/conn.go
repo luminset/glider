@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nadoo/glider/pkg/pool"
@@ -75,6 +76,69 @@ func Relay(left, right net.Conn) error {
 	}
 
 	return nil
+}
+
+// countingConn counts bytes read from a connection without altering its
+// identity as a net.Conn. Used by RelayTunnel to tell "upstream accepted the
+// tunnel and answered nothing" apart from a normal teardown.
+type countingConn struct {
+	net.Conn
+	read atomic.Int64
+}
+
+func (c *countingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.read.Add(int64(n))
+	}
+	return n, err
+}
+
+// RelayTunnel relays a client/upstream tunnel and returns the number of bytes
+// read from each side plus the relay error. It is used only when the
+// EXPERIMENTAL family fast-fallback learning is on; ordinary tunnels keep
+// Relay and its zero-copy fast path.
+//
+// Two differences from Relay matter here:
+//
+//   - When the upstream side finishes first, the client read is unblocked
+//     immediately instead of waiting out the 5s drain deadline. An upstream
+//     that answers CONNECT with 200 and closes a moment later would otherwise
+//     hold the client for five extra seconds before the EOF is delivered.
+//   - Byte counts let the caller recognise "client spoke, upstream answered
+//     nothing, then closed" - a reliable sign that this upstream has no route
+//     to the destination family, even though Copy swallows io.EOF and Relay
+//     therefore returns nil.
+func RelayTunnel(left, right net.Conn) (clientBytes, upstreamBytes int64, upstreamEOF bool, err error) {
+	cl := &countingConn{Conn: left}
+	cr := &countingConn{Conn: right}
+	var err1, err2 error
+	var wg sync.WaitGroup
+	var wait = 5 * time.Second
+
+	wg.Go(func() {
+		_, err1 = Copy(cr, cl)
+		// Client finished first: still give the upstream a window to flush
+		// whatever response it may already be sending.
+		cr.SetReadDeadline(time.Now().Add(wait))
+	})
+
+	_, err2 = Copy(cl, cr)
+	// A nil error here means the read on the upstream side hit EOF, i.e. the
+	// upstream closed first. A deadline error means the client side finished
+	// first and we cut the upstream read short.
+	upstreamEOF = err2 == nil
+	// Upstream finished first: no more bytes can arrive for the client, so do
+	// not make it wait for the drain timeout.
+	cl.SetReadDeadline(time.Now())
+	wg.Wait()
+
+	if err1 != nil && !errors.Is(err1, os.ErrDeadlineExceeded) {
+		err = err1
+	} else if err2 != nil && !errors.Is(err2, os.ErrDeadlineExceeded) {
+		err = err2
+	}
+	return cl.read.Load(), cr.read.Load(), upstreamEOF, err
 }
 
 // Copy copies from src to dst.

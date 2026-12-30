@@ -201,6 +201,21 @@ func (p *Proxy) ReportFailure(dialer proxy.Dialer, addr string) {
 	p.findDialer(addr).ReportFailure(dialer, addr)
 }
 
+// FastFallbackEnabled implements proxy.FastFallbackAware so tunnel servers
+// switch to RelayTunnel, which notices a silent upstream close that Copy
+// would otherwise report as a clean EOF.
+func (p *Proxy) FastFallbackEnabled() bool {
+	if p.main.failFast {
+		return true
+	}
+	for _, g := range p.all {
+		if g.failFast {
+			return true
+		}
+	}
+	return false
+}
+
 // DialUDP connects to the given address via the proxy.
 //
 // EXPERIMENTAL family-aware routing: same advisory gate as Dial. A UDP probe

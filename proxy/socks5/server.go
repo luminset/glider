@@ -93,6 +93,25 @@ func (s *Socks5) Serve(c net.Conn) {
 
 	log.F("[socks5] %s <-> %s via %s", c.RemoteAddr(), tgt, proxy.Describe(dialer))
 
+	if proxy.FastFallbackEnabled(s.proxy) {
+		cBytes, uBytes, upstreamEOF, err := proxy.RelayTunnel(c, rc)
+		if err != nil {
+			log.F("[socks5] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), tgt, proxy.Describe(dialer), err)
+			if !strings.Contains(err.Error(), s.addr) {
+				s.proxy.Record(dialer, false)
+				proxy.ReportFailure(s.proxy, dialer, tgt.String())
+			}
+		} else if upstreamEOF && cBytes > 0 && uBytes == 0 {
+			// See proxy/http/server.go: an upstream that answers CONNECT and
+			// then closes without a byte must still be learned as a failure.
+			log.F("[socks5] %s <-> %s via %s, upstream closed tunnel without a byte after %d client bytes (EXPERIMENTAL fast-fallback); learning family failure",
+				c.RemoteAddr(), tgt, proxy.Describe(dialer), cBytes)
+			s.proxy.Record(dialer, false)
+			proxy.ReportFailure(s.proxy, dialer, tgt.String())
+		}
+		return
+	}
+
 	if err = proxy.Relay(c, rc); err != nil {
 		log.F("[socks5] %s <-> %s via %s, relay error: %v", c.RemoteAddr(), tgt, proxy.Describe(dialer), err)
 		// record remote conn failure only

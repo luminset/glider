@@ -47,6 +47,23 @@ func ReportFailure(p Proxy, dialer Dialer, addr string) {
 	}
 }
 
+// FastFallbackAware is implemented by proxies with the EXPERIMENTAL family
+// fast-fallback learning enabled. Tunnel servers check it to decide whether to
+// use RelayTunnel, which notices an upstream that accepts a connection and
+// then closes without a single byte in reply.
+type FastFallbackAware interface {
+	FastFallbackEnabled() bool
+}
+
+// FastFallbackEnabled reports whether any group in p is learning family
+// failures from real relay outcomes.
+func FastFallbackEnabled(p Proxy) bool {
+	if a, ok := p.(FastFallbackAware); ok {
+		return a.FastFallbackEnabled()
+	}
+	return false
+}
+
 // Describe renders a dialer for logging: "addr", or "addr (group)" when the
 // dialer can say which forwarder group served it.
 //
