@@ -379,3 +379,76 @@ func (shortWriter) Write(p []byte) (int, error) {
 	}
 	return 0, nil
 }
+
+func TestIsIPLiteralAndFallbackLearningNote(t *testing.T) {
+	cases := []struct {
+		addr string
+		ip   bool
+		note string
+	}{
+		{"1.1.1.1:443", true, "; learning family failure"},
+		{"[2606:4700:4700::1111]:443", true, "; learning family failure"},
+		{"[::1]:18011", true, "; learning family failure"},
+		{"dataflow.biliapi.com:443", false, "; domain target, no family verdict learned"},
+		{"localhost:443", false, "; domain target, no family verdict learned"},
+		{"1.1.1.1", true, "; learning family failure"},
+		{"not-an-addr", false, "; domain target, no family verdict learned"},
+	}
+	for _, tc := range cases {
+		if got := IsIPLiteral(tc.addr); got != tc.ip {
+			t.Errorf("IsIPLiteral(%q) = %v, want %v", tc.addr, got, tc.ip)
+		}
+		if got := FallbackLearningNote(tc.addr); got != tc.note {
+			t.Errorf("FallbackLearningNote(%q) = %q, want %q", tc.addr, got, tc.note)
+		}
+	}
+}
+
+// A normal tunnel must be byte-identical between Relay and RelayTunnel: the
+// fast-fallback path only changes EOF handling and byte counting, never the
+// bytes on the wire (which is what protocol-fingerprint checks observe).
+func TestRelayTunnelPreservesWireBytes(t *testing.T) {
+	clientHello := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	serverReply := []byte("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+
+	run := func(useTunnel bool) (string, string) {
+		c1, c2 := net.Pipe()
+		u1, u2 := net.Pipe()
+		deadline := time.Now().Add(2 * time.Second)
+		for _, conn := range []net.Conn{c1, c2, u1, u2} {
+			conn.SetDeadline(deadline)
+		}
+		defer c1.Close()
+		defer u1.Close()
+
+		var gotUpstream, gotClient bytes.Buffer
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			go c2.Write(clientHello)
+			io.Copy(&gotClient, c2)
+		})
+		wg.Go(func() {
+			wg.Go(func() { io.Copy(&gotUpstream, u2) })
+			u2.Write(serverReply)
+		})
+		if useTunnel {
+			RelayTunnel(c1, u1)
+		} else {
+			Relay(c1, u1)
+		}
+		// Release the peer ends so the two capture goroutines can finish.
+		c2.Close()
+		u2.Close()
+		wg.Wait()
+		return gotUpstream.String(), gotClient.String()
+	}
+
+	oldUp, oldCl := run(false)
+	newUp, newCl := run(true)
+	if newUp != oldUp || newCl != oldCl {
+		t.Fatalf("wire bytes differ: upstream %q vs %q, client %q vs %q", oldUp, newUp, oldCl, newCl)
+	}
+	if newUp != string(clientHello) || newCl != string(serverReply) {
+		t.Fatalf("unexpected bytes: upstream %q, client %q", newUp, newCl)
+	}
+}

@@ -183,8 +183,8 @@ func (s *HTTP) servHTTPS(r *request, c net.Conn) {
 			// accepts CONNECT and then gracefully closes after the client's
 			// first bytes. Without this check the family is never learned and
 			// every IPv6 request rediscovers the same 5-6s failure.
-			log.F("[https] %s <-> %s via %s, upstream closed tunnel without a byte after %d client bytes (EXPERIMENTAL fast-fallback); learning family failure",
-				c.RemoteAddr(), r.uri, proxy.Describe(dialer), cBytes)
+			log.F("[https] %s <-> %s via %s, upstream closed tunnel without a byte after %d client bytes (EXPERIMENTAL fast-fallback)%s",
+				c.RemoteAddr(), r.uri, proxy.Describe(dialer), cBytes, proxy.FallbackLearningNote(r.uri))
 			s.proxy.Record(dialer, false)
 			proxy.ReportFailure(s.proxy, dialer, r.uri)
 		}

@@ -104,8 +104,8 @@ func (s *Socks5) Serve(c net.Conn) {
 		} else if upstreamEOF && cBytes > 0 && uBytes == 0 {
 			// See proxy/http/server.go: an upstream that answers CONNECT and
 			// then closes without a byte must still be learned as a failure.
-			log.F("[socks5] %s <-> %s via %s, upstream closed tunnel without a byte after %d client bytes (EXPERIMENTAL fast-fallback); learning family failure",
-				c.RemoteAddr(), tgt, proxy.Describe(dialer), cBytes)
+			log.F("[socks5] %s <-> %s via %s, upstream closed tunnel without a byte after %d client bytes (EXPERIMENTAL fast-fallback)%s",
+				c.RemoteAddr(), tgt, proxy.Describe(dialer), cBytes, proxy.FallbackLearningNote(tgt.String()))
 			s.proxy.Record(dialer, false)
 			proxy.ReportFailure(s.proxy, dialer, tgt.String())
 		}

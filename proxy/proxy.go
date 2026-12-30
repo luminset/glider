@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"net"
+	"net/netip"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -100,6 +101,30 @@ func DialerAddr(d interface{ Addr() string }) string {
 		return ""
 	}
 	return d.Addr()
+}
+
+// IsIPLiteral reports whether addr's host is a literal IPv4 or IPv6 address.
+// A domain name is resolved by the upstream proxy, so glider cannot attribute a
+// relay failure to an address family for it; callers use this to avoid claiming
+// that a family verdict was learned when it was not.
+func IsIPLiteral(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	_, err = netip.ParseAddr(host)
+	return err == nil
+}
+
+// FallbackLearningNote is the accurate suffix for a fast-fallback silent-close
+// log: family verdicts are only learned for literal-IP destinations, never for
+// domain names whose address family is decided by the upstream.
+func FallbackLearningNote(addr string) string {
+	if IsIPLiteral(addr) {
+		return "; learning family failure"
+	}
+	return "; domain target, no family verdict learned"
 }
 
 const (
