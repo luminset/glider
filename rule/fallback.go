@@ -72,10 +72,18 @@ func newFamilyResolver() *familyResolver {
 	}
 }
 
+// familyHintCacheLimit is the point at which expired domain hints are swept.
+// Entries expire by TTL but a map never shrinks on expiration alone, so a
+// long-running proxy resolving many distinct names would otherwise retain one
+// entry per name for the lifetime of the process.
+const familyHintCacheLimit = 256
+
 // onlyAAAA reports whether host has AAAA answers but no usable A answer.
 // It never blocks a request: resolution failures and mixed/dual-stack answers
 // both return false, leaving normal dialing untouched.
 func (r *familyResolver) onlyAAAA(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+
 	r.mu.Lock()
 	if hint, ok := r.hints[host]; ok && time.Now().Before(hint.expires) {
 		r.mu.Unlock()
@@ -103,6 +111,14 @@ func (r *familyResolver) onlyAAAA(host string) bool {
 	onlyV6 := v6 > 0 && v4 == 0
 
 	r.mu.Lock()
+	if len(r.hints) >= familyHintCacheLimit {
+		now := time.Now()
+		for k, h := range r.hints {
+			if !now.Before(h.expires) {
+				delete(r.hints, k)
+			}
+		}
+	}
 	r.hints[host] = domainFamilyHint{onlyV6: onlyV6, expires: time.Now().Add(r.ttl)}
 	r.mu.Unlock()
 

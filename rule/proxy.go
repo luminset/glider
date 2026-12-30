@@ -261,6 +261,13 @@ func (p *Proxy) findDialer(dstAddr string) *FwdrGroup {
 
 	if ip, err := netip.ParseAddr(host); err == nil {
 		ip = ip.Unmap()
+		// A link-local destination always carries a zone ("fe80::1%12"): the
+		// zone is an interface selector, not part of the address. netip's
+		// Prefix.Contains refuses zoned addresses outright, so a cidr rule such
+		// as fe80::/10 would silently never match until the zone is dropped.
+		if ip.Zone() != "" {
+			ip = ip.WithZone("")
+		}
 
 		// check ip
 		if proxy, ok := p.ipMap.Load(ip); ok {

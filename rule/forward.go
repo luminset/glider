@@ -320,26 +320,41 @@ func (f *Forwarder) SetFamilyStatus(fam family, status uint32) {
 	}
 
 	old := f.families[idx].status.Swap(status)
-	if old == status {
-		return
-	}
 
-	if status == familyStatusOK {
-		f.families[idx].failures.Store(0)
-		f.families[idx].relayFailures.Store(0)
+	if status == familyStatusBad {
+		// A verdict recorded through this setter comes from a configured probe
+		// or from the dial-failure threshold; neither expires on its own. Drop
+		// any cooldown marker left by learn mode, or ExpireLearnedBad would
+		// later lift a verdict that a probe still insists on.
+		other := &f.families[1-idx]
+		otherLearned := other.status.Load() == familyStatusBad && other.badUntil.Load() != 0
 		f.families[idx].badUntil.Store(0)
-		f.Enable()
-	} else if status == familyStatusUnknown {
-		f.families[idx].badUntil.Store(0)
-		f.families[idx].relayFailures.Store(0)
-	} else if status == familyStatusBad &&
-		f.FamilyStatus(familyV4) == familyStatusBad &&
-		f.FamilyStatus(familyV6) == familyStatusBad &&
-		f.FamilyProbed(familyV4, false) && f.FamilyProbed(familyV6, false) {
-		// Disabling the forwarder takes its TCP traffic down as well, so it needs
-		// two verdicts that can actually be trusted: a family that was never
-		// probed must not contribute one of them.
-		f.Disable()
+
+		if old == status {
+			return
+		}
+		if f.FamilyStatus(familyV4) == familyStatusBad &&
+			f.FamilyStatus(familyV6) == familyStatusBad &&
+			f.FamilyProbed(familyV4, false) && f.FamilyProbed(familyV6, false) &&
+			!otherLearned {
+			// Disabling the forwarder takes its TCP traffic down as well, so it needs
+			// two verdicts that can actually be trusted: a family that was never
+			// probed must not contribute one of them, and neither may an expiring
+			// verdict learned from connection failures.
+			f.Disable()
+		}
+	} else if old != status {
+		if status == familyStatusOK {
+			f.families[idx].failures.Store(0)
+			f.families[idx].relayFailures.Store(0)
+			f.families[idx].badUntil.Store(0)
+			f.Enable()
+		} else if status == familyStatusUnknown {
+			f.families[idx].badUntil.Store(0)
+			f.families[idx].relayFailures.Store(0)
+		}
+	} else {
+		return
 	}
 
 	for _, h := range f.familyHandlers {
@@ -410,10 +425,17 @@ func (f *Forwarder) ExpireLearnedBad(fam family) bool {
 	if until == 0 || time.Now().UnixNano() < until {
 		return false
 	}
+	// Claim the expiry on the marker itself: only the goroutine that moves this
+	// exact expired value to zero lifts the verdict. A concurrent re-learn
+	// stores a fresh future deadline, and CAS refuses to overwrite it. (Storing
+	// zero unconditionally after the status CAS could otherwise leave status
+	// Bad with no cooldown left to ever lift it.)
+	if !st.badUntil.CompareAndSwap(until, 0) {
+		return false
+	}
 	if !st.status.CompareAndSwap(familyStatusBad, familyStatusUnknown) {
 		return false
 	}
-	st.badUntil.Store(0)
 	st.relayFailures.Store(0)
 	log.F("[forwarder] %s(%d) %s learned verdict expired, capability is unknown again",
 		f.addr, f.Priority(), fam)
@@ -471,6 +493,11 @@ func (f *Forwarder) IncFailuresFor(fam family) {
 			log.F("[forwarder] %s(%d) reaches %s maxfailures: %d (learned from connections, no %s probe)",
 				f.addr, f.Priority(), fam, f.MaxFailures(), fam)
 			f.SetLearnedFamilyBad(fam)
+			// The counter that just fired must be able to reach the threshold
+			// again after the cooldown expires: leaving it at maxfailures makes
+			// every later increment maxfailures+1 and the equality check below
+			// never fires a second time.
+			f.families[idx].failures.Store(0)
 			return
 		}
 		log.F("[forwarder] %s(%d) reaches %s maxfailures: %d",
