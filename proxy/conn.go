@@ -84,12 +84,20 @@ func Relay(left, right net.Conn) error {
 type countingConn struct {
 	net.Conn
 	read atomic.Int64
+
+	// readErr remembers the error the reading goroutine saw last. It is only
+	// written by the single goroutine that reads this connection and only read
+	// by RelayTunnel after its WaitGroup has joined that goroutine.
+	readErr error
 }
 
 func (c *countingConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
 		c.read.Add(int64(n))
+	}
+	if err != nil {
+		c.readErr = err
 	}
 	return n, err
 }
@@ -124,21 +132,40 @@ func RelayTunnel(left, right net.Conn) (clientBytes, upstreamBytes int64, upstre
 	})
 
 	_, err2 = Copy(cl, cr)
-	// A nil error here means the read on the upstream side hit EOF, i.e. the
-	// upstream closed first. A deadline error means the client side finished
-	// first and we cut the upstream read short.
-	upstreamEOF = err2 == nil
 	// Upstream finished first: no more bytes can arrive for the client, so do
 	// not make it wait for the drain timeout.
 	cl.SetReadDeadline(time.Now())
 	wg.Wait()
 
-	if err1 != nil && !errors.Is(err1, os.ErrDeadlineExceeded) {
+	// "The upstream closed first" needs more than err2 == nil. A nil err2 only
+	// says the read on the upstream side reached EOF; the client may simply
+	// have finished its own side first (browser cancel, CloseWrite after an
+	// upload) and the upstream then closed without a reply within the drain
+	// window. That is not evidence the upstream cannot reach the destination
+	// family. The client let go first when its Copy returned nil (clean FIN) or
+	// when its reader saw a non-timeout error (reset).
+	clientLetGo := err1 == nil || (cl.readErr != nil && !isTimeoutErr(cl.readErr))
+	upstreamEOF = err2 == nil && !clientLetGo
+
+	if err1 != nil && !isTimeoutErr(err1) {
 		err = err1
-	} else if err2 != nil && !errors.Is(err2, os.ErrDeadlineExceeded) {
+	} else if err2 != nil && !isTimeoutErr(err2) {
 		err = err2
 	}
 	return cl.read.Load(), cr.read.Load(), upstreamEOF, err
+}
+
+// isTimeoutErr reports whether err is a deadline that was armed locally (ours
+// or the caller's), which says nothing about the peer.
+func isTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // Copy copies from src to dst.

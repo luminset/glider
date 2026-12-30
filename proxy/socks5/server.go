@@ -106,7 +106,8 @@ func (s *Socks5) Serve(c net.Conn) {
 			// then closes without a byte must still be learned as a failure.
 			log.F("[socks5] %s <-> %s via %s, upstream closed tunnel without a byte after %d client bytes (EXPERIMENTAL fast-fallback)%s",
 				c.RemoteAddr(), tgt, proxy.Describe(dialer), cBytes, proxy.FallbackLearningNote(tgt.String()))
-			s.proxy.Record(dialer, false)
+			// See proxy/http/server.go: only the fast-fallback per-family
+			// counter learns from this, never the classic failure counter.
 			proxy.ReportFailure(s.proxy, dialer, tgt.String())
 		}
 		return

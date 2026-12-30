@@ -1,10 +1,12 @@
 package http
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/textproto"
+	"os"
 	"strings"
 	"time"
 
@@ -185,7 +187,10 @@ func (s *HTTP) servHTTPS(r *request, c net.Conn) {
 			// every IPv6 request rediscovers the same 5-6s failure.
 			log.F("[https] %s <-> %s via %s, upstream closed tunnel without a byte after %d client bytes (EXPERIMENTAL fast-fallback)%s",
 				c.RemoteAddr(), r.uri, proxy.Describe(dialer), cBytes, proxy.FallbackLearningNote(r.uri))
-			s.proxy.Record(dialer, false)
+			// Only the fast-fallback group's per-family counter learns from
+			// this; the classic per-forwarder failure counter must not be
+			// touched, or a non-family group sharing this process would disable
+			// a healthy forwarder after a few silent closes.
 			proxy.ReportFailure(s.proxy, dialer, r.uri)
 		}
 		return
@@ -339,7 +344,13 @@ func (s *HTTP) servHTTP(req *request, c *proxy.Conn) {
 		// EXPERIMENTAL fast-fallback: "Upstream closed connection" is the
 		// clearest evidence that this upstream cannot serve the destination's
 		// address family. Learn it instead of rediscovering it per request.
-		proxy.ReportFailure(s.proxy, dialer, req.target)
+		// A deadline here is NOT that evidence: the request-body goroutine above
+		// arms rc.SetDeadline(time.Now()) once the client finishes its body, so
+		// the read fails locally. Counting that would let a client that
+		// half-closes after its request mark a healthy family unavailable.
+		if !isLocalDeadline(err) {
+			proxy.ReportFailure(s.proxy, dialer, req.target)
+		}
 		if errorPageEnabled() {
 			texts := textsFor(req.rawHeader.Get("Accept-Language"))
 			sendErrorPage(c, req.proto, "502 Bad Gateway", errorPage{
@@ -432,4 +443,14 @@ func (s *HTTP) servHTTP(req *request, c *proxy.Conn) {
 	c.Write(buf.Bytes())
 
 	proxy.Copy(c, r)
+}
+
+// isLocalDeadline reports whether err is a deadline/time-out armed by this
+// process rather than a failure reported by the upstream peer.
+func isLocalDeadline(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
