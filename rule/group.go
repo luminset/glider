@@ -565,6 +565,15 @@ func (p *FwdrGroup) Check() {
 	log.F("[group] %s: EXPERIMENTAL family checks: check4=%s, check6=%s, check4udp=%s, check6udp=%s",
 		p.name, check4, p.config.Check6, p.config.Check4UDP, p.config.Check6UDP)
 
+	if checker4 != nil && !strings.HasPrefix(strings.TrimSpace(check4), "file://") && !checkTargetIsIPv4Literal(check4) {
+		log.Printf("[group] %s: WARNING: check4=%q is not an IPv4 literal; the upstream resolves it, so the probe may test IPv6 or a mixed path and does not prove IPv4 works",
+			p.name, check4)
+	}
+	if checker6 != nil && !strings.HasPrefix(strings.TrimSpace(p.config.Check6), "file://") && !checkTargetIsIPv6Literal(p.config.Check6) {
+		log.Printf("[group] %s: WARNING: check6=%q is not an IPv6 literal; it can succeed over IPv4 and mark IPv6 available without ever testing it",
+			p.name, p.config.Check6)
+	}
+
 	// A family in family mode with no checker of its own is a trap worth naming:
 	// its status can only be pushed to "unavailable" by dial failures and
 	// nothing will ever push it back.

@@ -148,6 +148,21 @@ func (f *Forwarder) AbsoluteURI() bool {
 	return false
 }
 
+// DialProbe connects like Dial but leaves the traffic failure counters alone.
+// Health checkers use it: they apply their own thresholds and status handling,
+// and a probe that fails because the check target is temporarily unreachable is
+// not a traffic failure. Counting it here (a domain target is familyAny, so it
+// landed in the global counter) let an unstable probe reach maxfailures and
+// Disable() the whole forwarder for every protocol and family.
+func (f *Forwarder) DialProbe(network, addr string) (net.Conn, error) {
+	return f.Dialer.Dial(network, addr)
+}
+
+// DialUDPProbe is DialProbe for UDP.
+func (f *Forwarder) DialUDPProbe(network, addr string) (net.PacketConn, error) {
+	return f.Dialer.DialUDP(network, addr)
+}
+
 // Dial dials to addr and returns conn.
 func (f *Forwarder) Dial(network, addr string) (c net.Conn, err error) {
 	fam := targetFamily(addr)

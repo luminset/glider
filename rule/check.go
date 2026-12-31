@@ -76,6 +76,28 @@ func checkTargetIsIPv4Literal(check string) bool {
 	return ip.Unmap().Is4()
 }
 
+// checkTargetIsIPv6Literal reports whether a check target names an IPv6
+// literal rather than a host name. A domain "IPv6" probe is resolved by the
+// upstream, so it may succeed over IPv4 and mark IPv6 available without ever
+// testing an IPv6 path.
+func checkTargetIsIPv6Literal(check string) bool {
+	if !strings.Contains(check, "://") {
+		check += "://"
+	}
+
+	u, err := url.Parse(check)
+	if err != nil || u.Scheme == "file" {
+		return false
+	}
+
+	ip, err := netip.ParseAddr(u.Hostname())
+	if err != nil {
+		return false
+	}
+	ip = ip.Unmap()
+	return ip.Is6()
+}
+
 // newUDPCheckerFromConfig returns a UDP checker for a check4udp / check6udp
 // value.
 //
@@ -127,7 +149,7 @@ func newTcpChecker(addr string, timeout time.Duration) *tcpChecker {
 // Check implements the Checker interface.
 func (c *tcpChecker) Check(fwdr *Forwarder) (time.Duration, error) {
 	startTime := time.Now()
-	rc, err := fwdr.Dial("tcp", c.addr)
+	rc, err := fwdr.DialProbe("tcp", c.addr)
 	if err != nil {
 		return 0, err
 	}
@@ -173,7 +195,7 @@ func newHttpChecker(addr, uri, expect string, timeout time.Duration, withTLS boo
 // Check implements the Checker interface.
 func (c *httpChecker) Check(fwdr *Forwarder) (time.Duration, error) {
 	startTime := time.Now()
-	rc, err := fwdr.Dial("tcp", c.addr)
+	rc, err := fwdr.DialProbe("tcp", c.addr)
 	if err != nil {
 		return 0, err
 	}
@@ -242,7 +264,7 @@ func newUDPChecker(addr string, timeout time.Duration) *udpChecker {
 func (c *udpChecker) Check(fwdr *Forwarder) (time.Duration, error) {
 	startTime := time.Now()
 
-	pc, err := fwdr.DialUDP("udp", c.addr)
+	pc, err := fwdr.DialUDPProbe("udp", c.addr)
 	if err != nil {
 		return 0, err
 	}
